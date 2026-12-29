@@ -1,6 +1,6 @@
 # Telegram Digest
 
-[English](README.md) · **Русский** · [Как работают промпты](docs/PROMPTS.ru.md) · [Последний выпуск](https://github.com/redheadesign/telegram-digest-bot/releases/latest)
+[English](README.md) · **Русский** · [Как работают промпты](docs/PROMPTS.ru.md) · [Последний выпуск](https://github.com/redheadesign/telegram-digest-bot/releases/latest) · [Поддержать проект](https://donatex.gg/donate/redheadesign)
 
 Telegram Digest каждый день собирает саммари активной группы. В выпуск попадают решения, задачи, открытые вопросы и запомнившиеся моменты. Бот может прислать саммари в личный чат, опубликовать его в группе или в отдельной теме форума. Бот, база данных и очередь работают на одной машине через Docker Compose. При установке можно выбрать русский или английский язык.
 

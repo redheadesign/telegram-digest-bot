@@ -1,6 +1,6 @@
 # Telegram Digest
 
-**English** · [Русский](README.ru.md) · [How the prompts work](docs/PROMPTS.md) · [Latest release](https://github.com/redheadesign/telegram-digest-bot/releases/latest)
+**English** · [Русский](README.ru.md) · [How the prompts work](docs/PROMPTS.md) · [Latest release](https://github.com/redheadesign/telegram-digest-bot/releases/latest) · [Support the project](https://donatex.gg/donate/redheadesign)
 
 Turn a busy Telegram group into a daily digest of decisions, tasks, open questions and memorable moments. Read it privately or post it to a group or forum topic. Run the bot, database and queue on one computer with Docker Compose. Choose English or Russian during setup.
 

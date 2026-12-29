@@ -193,7 +193,9 @@ test('owner can stop a staged send, and ambiguous Telegram acknowledgement canno
     if(method==='sendMessage')return send(method,body);
     delivered.push(body);throw Error('PRIVATE_RAW_MESSAGE');
   };
-  assert.equal((await act(retry,'finish',{items:facts},{send:fail})).status,'unknown');
+  const events=[];
+  assert.equal((await act(retry,'finish',{items:facts},{send:fail,log:x=>events.push(x)})).status,'unknown');
+  assert.deepEqual(events,['delivery_unconfirmed']);
   assert.equal((await act(retry,'finish',{items:facts},{send:fail})).status,'stale');
   t+=600;
   assert.equal((await claim()).status,'idle');

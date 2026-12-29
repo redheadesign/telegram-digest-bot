@@ -3,12 +3,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 process.env.BOT_LANGUAGE='ru';
 const {render,memeSection}=await import('../lib/digest-format.mjs');
+const {jobNote}=await import('../lib/i18n.mjs');
 
 const item=(id,kind,topic,text,quote='цитата')=>({id,kind,topic,text,quote});
 
 test('Russian meme headings use the selected installation language',()=>{
   assert.equal(memeSection([{line:'Часы'}],false,true),'# Мемы дня\n\n<p>Часы</p>');
   assert.equal(memeSection([{line:'Часы'}],false),'<h2>Мемы дня</h2>\n\n<p>Часы</p>');
+});
+
+test('Russian job notes preserve stored status markers without grammatical errors',()=>{
+  assert.equal(jobNote('Меньше 51 сообщений'),'Сообщений меньше 51');
+  assert.equal(jobNote('Лимит модели. Попытки исчерпаны'),'Лимит модели. Попытки исчерпаны');
 });
 
 function sample(items,group='-100777',partial=false){

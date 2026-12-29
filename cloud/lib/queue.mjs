@@ -129,7 +129,18 @@ function illustratedForm(route,markdown,files){
   return form;
 }
 
-export async function workerAction(input,{db,c,t,owner,send,fetchImage=telegramImage}) {
+// Keep only a fixed failure category. Never record URLs, response bodies,
+// exception messages, user identifiers, job identifiers or chat contents.
+export function deliveryProblem(error) {
+  if ([400,401,403,404,409,413,429].includes(error?.code))return 'http_'+error.code;
+  if (Number.isInteger(error?.code)&&error.code>=500&&error.code<600)return 'upstream_5xx';
+  if (error?.name==='TimeoutError'||error?.name==='AbortError')return 'timeout';
+  if (error instanceof SyntaxError)return 'invalid_response';
+  if (error instanceof TypeError)return 'transport';
+  return 'unconfirmed';
+}
+
+export async function workerAction(input,{db,c,t,owner,send,fetchImage=telegramImage,log=()=>{}}) {
   if(['art_heartbeat','art_finish','art_defer'].includes(input.op)){
     return artAction(input,{db,c,t,owner,send});
   }
@@ -193,7 +204,10 @@ export async function workerAction(input,{db,c,t,owner,send,fetchImage=telegramI
       const [lost]=await q(`UPDATE jobs SET state='unknown',lease=NULL,note='Проверьте историю Telegram'
         WHERE id=(SELECT id FROM jobs WHERE state='sending' AND lease_end<$1 ORDER BY b,id LIMIT 1)
         RETURNING id,gid,b`,[t]);
-      if(lost)await prepareNotice(q,notices,t,lost,'unknown');
+      if(lost){
+        log('delivery_expired_sending_marker');
+        await prepareNotice(q,notices,t,lost,'unknown');
+      }
       await materialize(q,t);
       const profile=String(input.profile||'').slice(0,64);
       const claimKey=/^[a-f0-9]{32}$/.test(input.claim_key)?input.claim_key:'';
@@ -329,13 +343,18 @@ export async function workerAction(input,{db,c,t,owner,send,fetchImage=telegramI
         try{mid=(await send('sendRichMessage',form,21000)).message_id;}
         catch(e){
           if(e.migrate||![400,403].includes(e.code))throw e;
+          log('delivery_plain_fallback_'+deliveryProblem(e));
           plainFallback=true;
           mid=(await text()).message_id;
         }
       }else mid=(await text()).message_id;
-      if(!Number.isSafeInteger(mid)||mid<=0){mid=null;state='unknown';note='Проверьте историю Telegram';}
+      if(!Number.isSafeInteger(mid)||mid<=0){
+        log('delivery_missing_message_id');
+        mid=null;state='unknown';note='Проверьте историю Telegram';
+      }
     }
     catch(e){
+      log('delivery_'+deliveryProblem(e));
       if(e.migrate&&job.dest==='group'&&await migrateGroup(q,job.gid,e.migrate)){
         state='queued';retry=t;note='Группа преобразована';
       }else if(e.code===429){state='queued';retry=t+Math.max(1,Number(e.retry)||30);note='Лимит Telegram';}

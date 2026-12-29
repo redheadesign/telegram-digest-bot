@@ -109,7 +109,7 @@ async function work(input, ctx) {
     await repairPending(db, c, t, botId, send);
     await refreshForums(db, c, t, botId, send);
   }
-  const result = await workerAction(input, {db, c, t:clock(), owner, send, fetchImage});
+  const result = await workerAction(input, {db, c, t:clock(), owner, send, fetchImage, log:ctx.log});
   if (input.op === 'probe' || input.op === 'status') Object.assign(result, {enabled:true, active_worker:'linux'});
   return result;
 }

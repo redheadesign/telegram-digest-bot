@@ -1,5 +1,7 @@
 """Check both language choices with generated values in disposable directories."""
 import os
+import io
+import json
 from pathlib import Path
 import secrets
 import shutil
@@ -14,6 +16,23 @@ import setup
 
 
 class Installation(unittest.TestCase):
+    def test_pairing_uses_private_sender_only(self):
+        challenge = secrets.token_hex(8)
+        code = "/pair_" + challenge
+        user = {"id": 101, "is_bot": False}
+        group = {"message": {"chat": {"id": -20, "type": "group"}, "from": user, "text": code}}
+        own = {"message": {"chat": {"id": 101, "type": "private"}, "from": user, "text": code}}
+        bad = {"message": {"chat": {"id": 55, "type": "private"}, "from": user, "text": code}}
+        def result(value):
+            return io.BytesIO(json.dumps({"ok": True, "result": value}).encode())
+        with patch("builtins.print"), patch("secrets.token_hex", return_value=challenge), \
+                patch("urllib.request.build_opener") as client:
+            client.return_value.open.side_effect = [result({"url": ""}), result([group, bad, own])]
+            self.assertEqual(setup.identify_owner("synthetic"), "101")
+            client.return_value.open.side_effect = [result({"url": "https://example.invalid"})]
+            with self.assertRaises(SystemExit):
+                setup.identify_owner("synthetic")
+
     def test_interactive(self):
         for lang, provider in (("ru", "openai"), ("en", "codex")):
             with self.subTest(lang=lang), tempfile.TemporaryDirectory() as work:

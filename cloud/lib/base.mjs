@@ -54,7 +54,12 @@ export async function telegram(method, body, timeout=9500) {
   const form=body instanceof FormData;
   const r=await fetch('https://api.telegram.org/bot'+token+'/'+method,{method:'POST',redirect:'error',
     ...(form?{body}:{headers:{'content-type':'application/json'},body:JSON.stringify(body)}),signal:AbortSignal.timeout(timeout)});
-  const data=await r.json();
+  let data;
+  try {data=await r.json();}
+  catch(error) {
+    if(r.status>=500)throw Object.assign(Error('Upstream error'),{code:r.status});
+    throw error;
+  }
   if(data.ok)return data.result;
   const e=Error('Telegram refused request');e.code=data.error_code;e.retry=data.parameters?.retry_after;e.migrate=data.parameters?.migrate_to_chat_id;throw e;
 }

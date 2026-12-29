@@ -2,12 +2,15 @@
 import argparse
 import base64
 import getpass
+import json
 import os
 from pathlib import Path
 import re
 import secrets
 import subprocess
 import sys
+import time
+import urllib.request
 import warnings
 
 ROOT = Path(__file__).resolve().parent
@@ -35,6 +38,51 @@ def hidden(label, check):
             if check(value):
                 return value
             print(say("Check the value and try again.", "Проверь значение и повтори ввод."))
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def identify_owner(token):
+    """Verify possession of a new bot's private chat. Never acknowledge queued events."""
+    client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+    def telegram(method, payload):
+        req = urllib.request.Request("https://api.telegram.org/bot" + token + "/" + method,
+                                     data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with client.open(req, timeout=16) as response:
+            data = json.loads(response.read(4_194_304))
+        if data.get("ok") is not True:
+            raise ValueError
+        return data["result"]
+
+    try:
+        if telegram("getWebhookInfo", {}).get("url") != "":
+            raise ValueError
+        code = "/pair_" + secrets.token_hex(8)
+        print(say("Within 2 minutes, send this command privately to your new bot. Keep it private.",
+                  "В течение двух минут отправь команду в личку новому боту. Никому её не показывай."))
+        print(code)
+        end = time.monotonic() + 120
+        while time.monotonic() < end:
+            for event in telegram("getUpdates", {"timeout": 8, "limit": 100}):
+                message = event.get("message", {})
+                chat = message.get("chat", {})
+                user = message.get("from", {})
+                uid = user.get("id")
+                if (message.get("text") == code and chat.get("type") == "private"
+                        and chat.get("id") == uid and user.get("is_bot") is False
+                        and type(uid) is int and 0 < uid < 2**53):
+                    return str(uid)
+            time.sleep(2)
+    except Exception:
+        # A network exception may include the bot URL and the credential.
+        pass
+    sys.exit(say("Pairing failed. Check the token, network and webhook, or enter your numeric ID.",
+                 "Привязка не удалась. Проверь токен, сеть и webhook или введи числовой ID."))
 
 
 def private_dir(path):
@@ -93,8 +141,11 @@ def main():
                    ("codex", "openai"), "codex")
     token = hidden(say("BotFather token", "Токен от BotFather"),
                    lambda x: re.fullmatch(r"[1-9]\d{3,15}:[A-Za-z0-9_-]{20,128}", x, re.ASCII))
-    owner = hidden(say("Your Telegram user ID", "Твой ID пользователя Telegram"),
-                   lambda x: re.fullmatch(r"[1-9][0-9]{0,15}", x) and int(x) < 2**53)
+    owner = hidden(say("Your Telegram user ID (press Enter to pair a new bot)",
+                       "Твой ID пользователя Telegram (Enter для привязки нового бота)"),
+                   lambda x: not x or re.fullmatch(r"[1-9][0-9]{0,15}", x) and int(x) < 2**53)
+    if not owner:
+        owner = identify_owner(token)
     key = "" if provider == "codex" else hidden(say("Provider API key", "API-ключ провайдера"),
                                                lambda x: re.fullmatch(r"[!-~]{8,4096}", x))
     initialize(ROOT, LANG, provider, token, owner, key)

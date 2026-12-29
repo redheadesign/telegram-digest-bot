@@ -4,6 +4,7 @@ import {availableMessages,materialize,MIN_MESSAGES} from './queue.mjs';
 import {remember,peopleMenu,isPresent} from './participants.mjs';
 import {migrateGroup,observeTopic,topicMenu,targetName,parseThread} from './forum.mjs';
 import {readHold,holdQueue,resumeQueue,resetAttempts,moscow,later,resume} from './guard.mjs';
+import {illustrationsEnabled} from './late-art.mjs';
 
 const say=(text,markup)=>({text, ...(markup && {reply_markup:markup})});
 function holdText(hold){
@@ -45,7 +46,7 @@ async function card(q,g,c) {
   return say(c.read('group:'+g.id,g.title)+'\n'+(g.active?ui.collecting:ui.stopped)+' · '+g.clock+' · '+g.zone+ui.delivery+await targetName(q,g,c)+ui.botMembership+(g.member?ui.confirmed:ui.pending),keyboard([
     [action(ui.time,'time'),action(ui.destination,'dest')],
     [action(ui.people,'allow'),action(ui.forget,'forget')],
-    [action(ui.styles+illustrationStyles[g.illustration_style],'styles')],
+    ...(illustrationsEnabled()?[[action(ui.styles+illustrationStyles[g.illustration_style],'styles')]]:[]),
     [action(ui.createDigest,'ondemand')],
     [[ui.pauseAll,later[1]],[ui.menu,'home']],
     [action(g.active?ui.stop:ui.start,g.active?'stop':'start')],
@@ -223,7 +224,8 @@ export async function handleUpdate(q,u,{owner,c,t,directory}) {
       const states={queued:ui.queued,running:ui.running,sending:ui.sending,sent:ui.sent,empty:ui.empty,unknown:ui.unknown,failed:ui.failed,cancelled:ui.cancelled,expired:ui.expired};
       const scheduled=localTime(g.next_at,g.zone);
       const next=g.active ? (Number(g.next_at)<=t?ui.waiting:ui.next)+scheduled+' '+g.zone : ui.inactive;
-      lines.push(c.read('group:'+g.id,g.title)+ui.buffered+g.waiting+ui.waitingJobs+g.pending+ui.sevenDays+g.delivered+' · '+(j?(states[j.state]||j.state)+' ('+j.count+ui.messages+j.elapsed+ui.seconds+jobNote(j.note):ui.noReports)+next);
+      const messageUnit=Number(j?.count)===1?ui.oneMessage:ui.messages;
+      lines.push(c.read('group:'+g.id,g.title)+ui.buffered+g.waiting+ui.waitingJobs+g.pending+ui.sevenDays+g.delivered+' · '+(j?(states[j.state]||j.state)+' ('+j.count+messageUnit+j.elapsed+ui.seconds+jobNote(j.note):ui.noReports)+next);
     }
     return say(lines.join('\n').slice(0,3900),keyboard([...pauseButtons(hold),[[ui.menu,'home']]]));
   }
@@ -260,6 +262,7 @@ export async function handleUpdate(q,u,{owner,c,t,directory}) {
     if(!g)return home();
     g=await syncDirectory(g);
     if(String(g.generation)!==rev || op==='show')return card(q,g,c);
+    if((op==='styles'||op==='style')&&!illustrationsEnabled())return card(q,g,c);
     if(op==='styles'){
       const options=Object.entries(illustrationStyles).map(([key,label])=>[
         [(key===g.illustration_style?'✓ ':'')+label,'style:'+id+':'+rev+':'+key]

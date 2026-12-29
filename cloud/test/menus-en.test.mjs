@@ -34,12 +34,16 @@ test('English installation translates controls, status, forum and retry notices'
     assert.equal((await press('add')).reply_markup.keyboard[0][0].text,'Choose group');
     await q("INSERT INTO groups(id,title,selected,member,active,forum,next_at) VALUES('-1',$1,true,true,true,true,$2)",
       [c.seal('group:-1','Example'),t+1000]);
-    await q("INSERT INTO jobs(id,gid,a,b,state,note,expires) VALUES('test','-1',0,1,'unknown',$1,$2)",
+    await q("INSERT INTO jobs(id,gid,a,b,state,note,count,expires) VALUES('test','-1',0,1,'unknown',$1,1,$2)",
       ['Проверьте историю Telegram',t+100]);
     const card = await press('show:-1:0');
+    assert.match(card.text,/Deliver to: General/);
+    assert.equal(buttons(await press('topics:-1:0:0'))[0].text,'General');
     assert(buttons(card).some(b=>b.text==='Retry delivery…'));
     assert(buttons(card).some(b=>b.text.includes('Newspaper satire')));
-    assert.match((await press('stats')).text,/Check the chat history in Telegram/);
+    const stats=await press('stats');
+    assert.match(stats.text,/Check the chat history in Telegram/);
+    assert.match(stats.text,/1 message, /);
     assert.match((await press('retry:-1:0')).text,/MSK may already be there/);
     for (const action of ['list','styles:-1:0','topics:-1:0:0','allow:-1:0','dest:-1:0','ondemand:-1:0','digest_later']) {
       await press(action);
@@ -51,6 +55,19 @@ test('English installation translates controls, status, forum and retry notices'
     assert.doesNotMatch(JSON.stringify(ui), /[а-яё]/i);
     assert.equal(jobNote('Меньше 51 сообщений'), 'Fewer than 51 messages');
     assert.equal(jobNote('Лимит модели. Попытки исчерпаны'), 'Model quota reached. Retry limit reached');
+    const previous=process.env.ILLUSTRATIONS;
+    try {
+      process.env.ILLUSTRATIONS='false';
+      for (const data of ['show:-1:0','styles:-1:0','style:-1:0:red_ink']) {
+        const reply=await press(data);
+        assert(!buttons(reply).some(b=>b.text.includes('Illustrations')));
+        assert.match(reply.text,/Deliver to: General/);
+      }
+      assert.equal((await q("SELECT illustration_style FROM groups WHERE id='-1'"))[0].illustration_style,'gazette');
+    } finally {
+      if(previous===undefined)delete process.env.ILLUSTRATIONS;
+      else process.env.ILLUSTRATIONS=previous;
+    }
   } finally {
     await pg.close();
   }

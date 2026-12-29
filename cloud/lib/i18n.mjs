@@ -48,8 +48,8 @@ export const ui = {
   privateDelivery:tr('вам в личку.','to your private chat.'),
   groupDelivery:tr('в группу.','to the group.'),
   requeued:tr('Выпуск снова в очереди.','Digest requeued.'),
-  fewer:tr('Доступно меньше ','Fewer than '),
-  changedOrInsufficient:tr(' сообщений или настройки изменились.',' messages are available or the settings changed.'),
+  fewer:tr('Доступных сообщений меньше ','Fewer than '),
+  changedOrInsufficient:tr(', или настройки изменились.',' messages are available or the settings changed.'),
   selectGroup:tr('Выберите группу и добавьте в неё бота со своего аккаунта. Расписание и режим сбора настраиваются в карточке группы.','Choose a group, then add the bot from your own account. Set the schedule and enable collection in group settings.'),
   chooseGroup:tr('Выбрать группу','Choose group'),
   noGroups:tr('Пока нет подключённых групп','No groups connected yet'),
@@ -70,6 +70,7 @@ export const ui = {
   buffered:tr(' · в сборнике ',' · buffered '),
   waitingJobs:tr(' · в очереди ',' · queued '),
   sevenDays:tr(' · доставлено за 7 дней ',' · delivered in the last 7 days: '),
+  oneMessage:tr(' сообщ., ',' message, '),
   messages:tr(' сообщ., ',' messages, '),
   seconds:tr(' с) ',' s) '),
   noReports:tr('выпусков ещё нет','no digests yet'),
@@ -109,6 +110,7 @@ export const ui = {
   peoplePrompt:tr('Выберите участника, чтобы исключить его из саммари или вернуть. Исключённые отмечены знаком ⊘.','Choose a member to exclude or restore. Excluded members are marked ⊘.'),
   privateChat:tr('в личку','private chat'),
   groupChat:tr('в группу','group'),
+  generalTopic:tr('Общая тема','General'),
   thread:tr('Ветка ','Topic '),
   otherTopic:tr('Указать другую ветку','Choose another topic'),
   chooseTopic:tr('Куда отправлять саммари? В списке ветки, которые бот уже видел.','Where should digests go? This list shows topics the bot has seen.'),
@@ -160,9 +162,10 @@ const notes = new Map([
 ]);
 
 export function jobNote(note) {
-  if (!note || !en) return note || '';
+  if (!note) return '';
   const few = note.match(/^Меньше (\d+) сообщений$/);
-  if (few) return 'Fewer than ' + few[1] + ' messages';
+  if (few) return tr('Сообщений меньше ' + few[1], 'Fewer than ' + few[1] + ' messages');
+  if (!en) return note;
   const suffix = '. Попытки исчерпаны';
   const exhausted = note.endsWith(suffix);
   const reason = notes.get(exhausted ? note.slice(0, -suffix.length) : note);

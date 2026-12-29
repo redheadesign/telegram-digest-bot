@@ -61,8 +61,8 @@ test('upgrade preserves history with colliding message IDs, opt-outs and General
     await msg(realChat,16,{text:'Исключён',from:{id:99,first_name:'Ник'}});
     assert.deepEqual((await db(q=>q('SELECT mid FROM messages ORDER BY mid'))).map(r=>r.mid),[-4,4]);
     let menu=await press('deliver','group');
-    assert.deepEqual(menu.reply_markup.inline_keyboard.flat().map(b=>b.text),['General','Афиша','Указать другую ветку','Назад']);
-    await press('thread','0');
+    assert.deepEqual(menu.reply_markup.inline_keyboard.flat().map(b=>b.text),['Общая тема','Афиша','Указать другую ветку','Назад']);
+    assert.match((await press('thread','0')).text,/Доставка: Общая тема/);
     const sent=[];
     const work=input=>workerAction(input,{db,c,t,owner,send:async(_,body)=>{sent.push(body);return {message_id:91};}});
     await seedMessages(pg,c,old,'22',t+1,49,newId);

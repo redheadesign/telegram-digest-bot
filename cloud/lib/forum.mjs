@@ -45,7 +45,7 @@ export async function observeTopic(q,gid,m,c){
 export async function targetName(q,g,c){
   if(g.dest==='owner')return ui.privateChat;
   if(!g.forum)return ui.groupChat;
-  if(!g.dest_thread)return 'General';
+  if(!g.dest_thread)return ui.generalTopic;
   const [topic]=await q('SELECT label FROM forum_topics WHERE gid=$1 AND thread=$2',[g.id,g.dest_thread]);
   return topic?.label?c.read('topic:'+g.id+':'+g.dest_thread,topic.label):ui.thread+g.dest_thread;
 }
@@ -55,7 +55,7 @@ export async function topicMenu(q,g,c,page=0){
   page=Math.min(Math.max(0,page),Math.max(0,Math.ceil(Number(n)/8)-1));
   const topics=await q('SELECT thread,label FROM forum_topics WHERE gid=$1 AND NOT closed ORDER BY thread LIMIT 8 OFFSET $2',[g.id,page*8]);
   const button=(label,op,arg)=>[label,[op,g.id,g.generation,arg].join(':')];
-  const rows=[[button('General','thread',0)],...topics.map(x=>[button(x.label?c.read('topic:'+g.id+':'+x.thread,x.label):ui.thread+x.thread,'thread',x.thread)])];
+  const rows=[[button(ui.generalTopic,'thread',0)],...topics.map(x=>[button(x.label?c.read('topic:'+g.id+':'+x.thread,x.label):ui.thread+x.thread,'thread',x.thread)])];
   const nav=[];if(page)nav.push(button('←','topics',page-1));if((page+1)*8<Number(n))nav.push(button('→','topics',page+1));
   if(nav.length)rows.push(nav);
   rows.push([button(ui.otherTopic,'findtopic','')],[[ui.back,'dest:'+g.id+':'+g.generation]]);

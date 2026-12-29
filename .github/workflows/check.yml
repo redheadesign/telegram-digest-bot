@@ -23,6 +23,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           source "$RUNNER_TEMP/venv/bin/activate"
           pip install --only-binary=:all: -r worker/requirements.txt
+          python -B tests/check_docs.py
           python -B tests/test_setup.py
           python -B -m unittest discover -s worker
           BOT_LANGUAGE=en node tests/pipeline.mjs

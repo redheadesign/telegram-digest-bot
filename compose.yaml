@@ -1,0 +1,104 @@
+services:
+  db:
+    build:
+      context: .
+      dockerfile: docker/database.Dockerfile
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: digest
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_admin
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    command: ["postgres", "-c", "log_min_error_statement=panic", "-c", "log_parameter_max_length_on_error=0", "-c", "log_error_verbosity=terse"]
+    secrets: [pg_admin, db_password]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [database]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d digest && psql -U postgres -d digest -Atc \"select 1 from pg_roles where rolname='digest'\" | grep -qx 1"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+  bot:
+    stop_grace_period: 45s
+    build:
+      context: .
+      dockerfile: docker/bot.Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [database, processing, telegram]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+    environment:
+      BOT_LANGUAGE: "${BOT_LANGUAGE:-en}"
+      ILLUSTRATIONS: "${ILLUSTRATIONS:-true}"
+      MEMES: "${MEMES:-true}"
+    secrets: [bot_token, owner_id, db_password, data_key, worker_key]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+  worker:
+    build:
+      context: .
+      dockerfile: docker/worker.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      bot:
+        condition: service_healthy
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [processing, models]
+    environment:
+      BOT_LANGUAGE: "${BOT_LANGUAGE:-en}"
+      WORKER_URL: http://bot:8080/api/worker
+      AI_PROVIDER: "${AI_PROVIDER:-codex}"
+      AI_BASE_URL: "${AI_BASE_URL:-https://api.openai.com/v1}"
+      TEXT_MODEL: "${TEXT_MODEL:-}"
+      IMAGE_MODEL: "${IMAGE_MODEL:-}"
+      VISION_MODEL: "${VISION_MODEL:-}"
+      CLOUD_PREVIEWS: "${CLOUD_PREVIEWS:-false}"
+      ILLUSTRATIONS: "${ILLUSTRATIONS:-true}"
+      MEMES: "${MEMES:-true}"
+    secrets: [worker_key, ai_key]
+    volumes:
+      - codexhome:/home/bot/.codex
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m,mode=1777
+      - /home/bot/.codex/generated_images:rw,nosuid,nodev,size=128m,uid=10001,gid=10001,mode=0700
+      - /home/bot/.codex/log:rw,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    stop_grace_period: 30s
+volumes:
+  pgdata:
+  codexhome:
+networks:
+  database:
+    internal: true
+  processing:
+    internal: true
+  telegram:
+  models:
+secrets:
+  pg_admin:
+    file: ./.secrets/pg_admin
+  db_password:
+    file: ./.secrets/db_password
+  bot_token:
+    file: ./.secrets/bot_token
+  owner_id:
+    file: ./.secrets/owner_id
+  worker_key:
+    file: ./.secrets/worker_key
+  data_key:
+    file: ./.secrets/data_key
+  ai_key:
+    file: ./.secrets/ai_key

@@ -1,0 +1,73 @@
+// All IDs, names and messages are synthetic test fixtures.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {PGlite} from '@electric-sql/pglite';
+import {cipher,DAY} from '../lib/base.mjs';
+import {lookupGroup,repairPending} from '../lib/participants.mjs';
+import {handleUpdate} from '../lib/bot.mjs';
+import {workerAction} from '../lib/queue.mjs';
+import {seedMessages} from './messages-fixture.mjs';
+
+test('existing membership, automatic names, scoped consent and one-shot manual rollup',async()=>{
+  const pg=await PGlite.create();
+  try{
+    await pg.exec(await readFile(new URL('../schema.sql',import.meta.url),'utf8'));
+    await pg.exec(await readFile(new URL('../late-art.sql',import.meta.url),'utf8'));
+    const db=fn=>pg.transaction(tx=>fn(async(sql,args=[])=>(await tx.query(sql,args)).rows));
+    const rows=(sql,args=[])=>db(q=>q(sql,args));
+    const c=cipher(Buffer.alloc(32,8).toString('base64')),gid='-100999',owner='11';
+    let t=1700000000,seq=1;
+    await rows('INSERT INTO groups(id,title,selected) VALUES($1,$2,true)',[gid,c.seal('group:'+gid,'Группа')]);
+    const directory=async method=>method==='getChatMember'?{status:'restricted',is_member:true}:[{user:{id:21,first_name:'Маша'}},{user:{id:99,is_bot:true,first_name:'Бот'}}];
+    assert.equal(await lookupGroup({message:{chat:{id:10,type:'private'},from:{id:10},chat_shared:{chat_id:gid}}},owner,'99',()=>assert.fail()),undefined);
+    await repairPending(db,c,t,'99',directory);assert.equal((await rows('SELECT member FROM groups'))[0].member,true);
+    const update=u=>db(q=>handleUpdate(q,{update_id:seq++,...u},{owner,c,t}));
+    const click=data=>update({callback_query:{from:{id:11},message:{chat:{type:'private',id:11}},data}});
+    const press=async op=>click(op+':'+gid+':'+(await rows('SELECT generation FROM groups'))[0].generation);
+    const message=(id,text)=>update({message:{date:t,message_id:id,chat:{type:'group',id:Number(gid)},from:{id:22,first_name:'Олег'},text}});
+    await message(1,'Личный черновик');assert.equal((await rows('SELECT * FROM messages')).length,0);
+    const menu=await press('allow'),people=menu.reply_markup.inline_keyboard.flat();
+    assert(people.some(x=>x.text==='Маша'));assert(!people.some(x=>x.text==='Бот'));
+    const person=await click(people.find(x=>x.text==='Олег').callback_data);
+    assert.equal(person.reply_markup.inline_keyboard[0][0].text,'Исключить из саммари');
+    await press('start');
+    const send=async()=>({message_id:100});
+    const work=input=>workerAction(input,{db,c,t,owner,send});
+    const choose=async day=>(await press('ondemand')).reply_markup.inline_keyboard[0].find(b=>b.callback_data.endsWith(':'+day)).callback_data;
+    assert.match((await click(await choose(1))).text,/пока нет/);
+    await message(2,'Срок в пятницу, служебные подробности');
+    await seedMessages(pg,c,gid,'22',t,49);
+    assert.match((await click(await choose(1))).text,/собрано 50/);
+    await seedMessages(pg,c,gid,'22',t,1,gid,1049);await click(await choose(1));
+    const firstTry=await work({op:'claim',paged:true});assert.equal(firstTry.messages.length,51);
+    await work({op:'defer',id:firstTry.id,lease:firstTry.lease,reason:'memory'});
+    const status=await work({op:'status'});assert.equal(status.latest_manual.wait_reason,'memory');
+    assert.equal((await work({op:'claim',hasMemory:false})).status,'idle');
+    const resumed=await work({op:'claim',paged:true,hasMemory:true,profile:'old'});assert.equal(resumed.id,firstTry.id);
+    await work({op:'defer',id:resumed.id,lease:resumed.lease,reason:'inference_timeout'});
+    assert.equal((await work({op:'status'})).latest_manual.wait_reason,'inference_timeout');
+    assert.equal((await work({op:'claim',hasMemory:true,profile:'old'})).status,'idle');
+    const daily=await work({op:'claim',paged:true,hasMemory:true,profile:'new'});assert.equal(daily.id,firstTry.id);
+    assert.equal((await work({op:'status'})).latest_manual.wait_reason,null);
+    assert.equal((await work({op:'finish',id:daily.id,lease:daily.lease,items:[{kind:'decision',id:2,quote:'в пятницу',text:'Срок в пятницу'}]})).status,'sent');
+    assert.equal((await rows('SELECT * FROM messages')).length,0);
+    assert.equal((await rows('SELECT body FROM published_facts')).length,0);
+    t+=2*DAY;await message(3,'Черновик готов');const schedule=(await rows('SELECT next_at FROM groups'))[0].next_at;
+    await seedMessages(pg,c,gid,'22',t,50);
+    const week=await choose(7);await click(week);await click(week);
+    assert.equal((await rows("SELECT count(*) AS n FROM jobs WHERE manual AND state='queued'"))[0].n,1);
+    assert.equal((await rows('SELECT next_at FROM groups'))[0].next_at,schedule);
+    const job=await work({op:'claim',paged:true});assert.equal(job.messages[0].id,3);assert.equal(job.messages.length,51);
+    await press('forget');await update({message:{chat:{type:'private',id:11},from:{id:11},text:'22'}});
+    assert.equal((await rows('SELECT * FROM published_facts')).length,0);
+    assert.equal((await work({op:'finish',id:job.id,lease:job.lease,items:[]})).status,'stale');
+    await rows('INSERT INTO authors(gid,uid,since_at) VALUES($1,$2,$3)',[gid,'23',t-1]);
+    const large=Array.from({length:220},(_,i)=>({mid:i+100,body:c.seal(gid+':'+(i+100),{name:'Нина',text:'а'.repeat(2000)})}));
+    await rows(`INSERT INTO messages(gid,mid,uid,ts,edited,seq,body,expires)
+      SELECT $1,mid,'23',$2,$2,mid,body,$3 FROM jsonb_to_recordset($4::text::jsonb) AS v(mid int,body text)`,[gid,t,t+8*DAY,JSON.stringify(large)]);
+    await click(await choose(2));const first=await work({op:'claim',paged:true});
+    assert(first.next>0);const second=await work({op:'page',id:first.id,lease:first.lease,offset:first.next});
+    assert.equal(second.next,null);assert.equal(new Set([...first.messages,...second.messages].map(m=>m.id)).size,220);
+  }finally{await pg.close();}
+});

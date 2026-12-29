@@ -1,0 +1,6 @@
+# Isolated test overlay. Used only on disposable CI runners.
+services:
+  bot:
+    volumes:
+      - ./tests/telegram-stub.mjs:/test/telegram-stub.mjs:ro
+    command: ["node", "--import", "/test/telegram-stub.mjs", "main.mjs"]

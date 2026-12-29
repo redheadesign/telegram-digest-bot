@@ -1,0 +1,50 @@
+name: Check
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Node and Python tests
+        run: |
+          npm ci --prefix cloud --ignore-scripts --no-audit --no-fund
+          npm test --prefix cloud
+          python3 -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          pip install --only-binary=:all: -r worker/requirements.txt
+          python -B tests/test_setup.py
+          python -B -m unittest discover -s worker
+          BOT_LANGUAGE=en node tests/pipeline.mjs
+          BOT_LANGUAGE=ru node tests/pipeline.mjs
+      - name: Build containers and start a disposable bot
+        run: |
+          python3 - <<'PY'
+          import secrets, setup
+          setup.initialize(setup.ROOT, "en", "codex", "12345:" + secrets.token_urlsafe(32), "99", "")
+          PY
+          export COMPOSE_FILE=compose.yaml:tests/compose.ci.yaml
+          docker compose config --quiet
+          docker compose build
+          docker compose up -d --wait --wait-timeout 120
+          docker compose exec -T worker python -B -c "import main; assert main.rpc({'op':'probe'})['status']=='ready'; assert main.tick()=='idle'"
+          docker compose exec -T worker codex --version
+          docker compose restart bot
+          docker compose up -d --wait --wait-timeout 90
+          docker compose exec -T worker python -B -c "import main; assert main.tick()=='idle'"
+      - name: Safe diagnostics
+        if: failure()
+        run: |
+          export COMPOSE_FILE=compose.yaml:tests/compose.ci.yaml
+          docker compose ps --all --format '{{.Service}} {{.State}} {{.Health}}' || true
+          docker compose logs --no-log-prefix bot | grep -Eo '(bot_ready|invalid_secrets|database_unavailable|telegram_unavailable|installation_mismatch|retention_failed|worker_listener_failed|poll_retry|worker_request_failed)' | sort | uniq -c || true

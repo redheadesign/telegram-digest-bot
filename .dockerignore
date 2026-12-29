@@ -1,0 +1,17 @@
+**
+!cloud/
+!cloud/package.json
+!cloud/package-lock.json
+!cloud/main.mjs
+!cloud/*.sql
+!cloud/lib/
+!cloud/lib/*.mjs
+!worker/
+!worker/*.py
+worker/test*.py
+!worker/requirements.txt
+!docker/
+!docker/*.Dockerfile
+!docker/fetch_cli.py
+!docker/requirements.txt
+!docker/init.sql

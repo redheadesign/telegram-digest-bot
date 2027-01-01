@@ -5,6 +5,7 @@ import {readFile} from 'node:fs/promises';
 import {PGlite} from '@electric-sql/pglite';
 import {cipher,DAY} from '../lib/base.mjs';
 import {handleUpdate} from '../lib/bot.mjs';
+import {backoff,MAX_ATTEMPTS} from '../lib/guard.mjs';
 import {workerAction} from '../lib/queue.mjs';
 import {seedMessages} from './messages-fixture.mjs';
 
@@ -82,43 +83,89 @@ test('only private owner can snooze all jobs, preserve messages and cancel activ
   assert.equal(delivered.length,1);
 });
 
-test('quota blocks other groups, expires after one day, stops on second failure, only owner can retry',async()=>{
+test('quota is probed automatically while other model failures stay local to the job',async()=>{
   await seed('-1000000000211');
   const job=await claim();
-  const defer={reason:'quota',detail:'PRIVATE_EXCEPTION_TEXT'};
-  const first=await act(job,'defer',defer);
+  const first=await act(job,'defer',{reason:'quota',detail:'PRIVATE_EXCEPTION_TEXT'});
   assert.equal(first.status,'queued');
-  assert.equal(first.defer_until,clock+DAY);
-  assert.equal((await act(job,'defer',defer)).status,'stale');
+  assert.equal(first.defer_until,clock+3600);
   assert.equal(alerts.length,1);
   assert.equal(alerts[0].chat_id,owner);
   assert.match(alerts[0].text,/лимит модели/);
   assert.doesNotMatch(JSON.stringify(alerts),/PRIVATE_EXCEPTION_TEXT|Скрытое название|Фоновая реплика|Участник/);
-  t+=DAY-1;
+  t+=3599;
   assert.equal((await claim({profile:'new',hasMemory:true})).status,'idle');
   t++;
-  // The other group may have the earlier end after a missed cutoff.
-  await query("UPDATE groups SET active=false WHERE id<>$1",[(await query('SELECT gid FROM jobs WHERE id=$1',[job.id]))[0].gid]);
   const next=await claim();
   assert.equal(next.id,job.id);
-  assert.equal((await act(next,'defer',{reason:'codex'})).status,'failed');
-  assert.equal(alerts.length,2);
-  assert.match(alerts[1].text,/Автоповторы этого выпуска остановлены/);
-  assert.equal((await jobState(job)).state,'failed');
-  assert.equal((await claim()).defer_until,t+DAY);
-  t+=DAY;
+  assert.deepEqual(await act(next,'defer',{reason:'codex',detail:'connection'}),{status:'queued'});
+  const other=await claim();
+  assert.notEqual(other.id,job.id);
+  assert.equal((await act(other,'finish',{items:facts})).status,'sent');
+  t+=1199;assert.equal((await claim()).status,'idle');t++;
+  const third=await claim();
+  assert.equal(third.id,job.id);
+  assert.equal((await act(third,'finish',{items:facts})).status,'sent');
+  assert.equal(alerts.length,1);
+  assert.equal(delivered.length,2);
+});
+
+test('expired sending lease gets one delayed recovery, confirmed and old unknown jobs stay closed',async()=>{
+  const job=await claim();
+  await query("UPDATE jobs SET state='sending',lease_end=$1 WHERE id=$2",[t-1,job.id]);
   assert.equal((await claim()).status,'idle');
-  const card=await click(button(alerts[1],/Открыть группу/));
-  const confirm=button(await click(button(card,/Повторить доставку/)),/Проверил/);
-  await click(confirm,22);
+  assert.equal((await jobState(job)).state,'queued');
+  t+=600;
+  const again=await claim();
+  assert.equal(again.id,job.id);
+  assert.equal((await act(again,'finish',{items:facts})).status,'sent');
+  assert.equal(delivered.length,1);
+  await query("INSERT INTO jobs(id,gid,a,b,state,expires) VALUES('yesterday',$1,$2,$3,'unknown',$4)",[gid,t-2*DAY,t-DAY,t+DAY]);
+  t+=1200;
   assert.equal((await claim()).status,'idle');
-  await click(confirm);
-  const retried=await claim();
-  assert.equal(retried.id,job.id);
-  assert.equal((await act(retried,'finish',{items:facts})).status,'sent');
-  await click(confirm);
+  assert.equal((await jobState({id:'yesterday'})).state,'unknown');
+  assert.equal(delivered.length,1);
+});
+
+test('transport retry survives restart and cannot replay a confirmed post',async()=>{
+  const job=await claim();
+  const lost=async()=>{throw new TypeError('fetch failed')};
+  const events=[];
+  assert.equal((await act(job,'finish',{items:facts},{send:lost,log:x=>events.push(x)})).status,'queued');
+  assert.deepEqual(events,['delivery_transport','delivery_auto_retry']);
+  assert.equal((await work({op:'outcome',id:job.id})).snapshot,job.snapshot);
+  assert.equal((await act(job,'finish',{items:facts})).status,'stale');
+  t+=599;
+  assert.equal((await claim()).status,'idle');
+  assert.match((await click('stats')).text,/автоповтор с/);
+  t++;
+  const next=await claim();
+  assert.equal(next.id,job.id);
+  assert.equal((await act(next,'finish',{items:facts})).status,'sent');
+  assert.equal((await act(next,'finish',{items:facts})).status,'stale');
+  t+=1200;
   assert.equal((await claim()).status,'idle');
   assert.equal(delivered.length,1);
+  assert.equal(alerts.length,0);
+  assert.equal((await work({op:'outcome',id:job.id})).snapshot,null);
+});
+
+test('DNS and explicit Telegram failures retry separately from lost acknowledgements',async()=>{
+  let original;
+  for(const [i,error] of [{cause:{code:'EAI_AGAIN'}},{code:502},{cause:{code:'UND_ERR_CONNECT_TIMEOUT'}}].entries()){
+    const job=await claim();
+    original??=job.id;
+    assert.equal(job.id,original);
+    const events=[];
+    const result=await act(job,'finish',{items:facts},{send:async()=>{throw error;},log:x=>events.push(x)});
+    assert.equal(result.status,'queued');
+    assert.deepEqual(events,[i===1?'delivery_upstream_5xx':'delivery_connect','delivery_auto_retry']);
+    t+=backoff(i+1);
+  }
+  const last=await claim();
+  assert.equal(last.id,original);
+  assert.equal((await act(last,'finish',{items:facts})).status,'sent');
+  assert.equal(alerts.length,0);
 });
 
 test('backoff and hard limit survive restarts, duplicate claims and notification timeout',async()=>{
@@ -132,9 +179,15 @@ test('backoff and hard limit survive restarts, duplicate claims and notification
   const second=await claim();
   assert.equal(second.id,job.id);
   assert.equal((await act(second,'defer',{reason:'service'})).status,'queued');
-  t+=3599;
+  t+=1199;
   assert.equal((await claim()).status,'idle');
   t++;
+  for(let n=3;n<MAX_ATTEMPTS;n++){
+    const current=await claim();
+    assert.equal(current.id,job.id);
+    assert.equal((await act(current,'defer',{reason:'service'})).status,'queued');
+    t+=backoff(n);
+  }
   const last=await claim();
   assert.equal(last.id,job.id);
   let sent=0;
@@ -149,7 +202,7 @@ test('backoff and hard limit survive restarts, duplicate claims and notification
 
 test('lost worker leases and repeated Telegram 429 are finite',async()=>{
   let job;
-  for(let i=0;i<3;i++){
+  for(let i=0;i<MAX_ATTEMPTS;i++){
     job=await claim();assert.equal(job.status,'job');
     t+=181;
   }
@@ -158,13 +211,13 @@ test('lost worker leases and repeated Telegram 429 are finite',async()=>{
   assert.equal(alerts.length,1);
   const confirm=button(await click('retry:'+gid+':0'),/Проверил/);
   await click(confirm);
-  for(let i=0;i<3;i++){
+  for(let i=0;i<MAX_ATTEMPTS;i++){
     job=await claim();assert.equal(job.status,'job');
     const outcome=await act(job,'finish',{items:facts},{send:async(method,body)=>{
       if(method==='sendRichMessage')throw Object.assign(Error('limited'),{code:429,retry:120});
       return send(method,body);
     }});
-    assert.equal(outcome.status,i<2?'queued':'failed');
+    assert.equal(outcome.status,i<MAX_ATTEMPTS-1?'queued':'failed');
     t+=119;
     assert.equal((await claim()).status,'idle');
     t++;
@@ -174,7 +227,7 @@ test('lost worker leases and repeated Telegram 429 are finite',async()=>{
   assert.equal(delivered.length,0);
 });
 
-test('owner can stop a staged send, and ambiguous Telegram acknowledgement cannot publish twice',async()=>{
+test('owner pause is respected and a second ambiguous delivery cannot start a retry loop',async()=>{
   const job=await claim();
   let gap=true;
   const interrupt=async fn=>{
@@ -194,12 +247,42 @@ test('owner can stop a staged send, and ambiguous Telegram acknowledgement canno
     delivered.push(body);throw Error('PRIVATE_RAW_MESSAGE');
   };
   const events=[];
-  assert.equal((await act(retry,'finish',{items:facts},{send:fail,log:x=>events.push(x)})).status,'unknown');
-  assert.deepEqual(events,['delivery_unconfirmed']);
+  assert.equal((await act(retry,'finish',{items:facts},{send:fail,log:x=>events.push(x)})).status,'queued');
+  assert.deepEqual(events,['delivery_unconfirmed','delivery_auto_retry']);
+  t+=600;
+  const again=await claim();
+  assert.equal(again.id,retry.id);
+  assert.equal((await act(again,'finish',{items:facts},{send:fail})).status,'unknown');
   assert.equal((await act(retry,'finish',{items:facts},{send:fail})).status,'stale');
   t+=600;
   assert.equal((await claim()).status,'idle');
   assert.equal(alerts.length,1);assert.equal(alerts[0].chat_id,owner);
   assert.doesNotMatch(alerts[0].text,/PRIVATE_RAW_MESSAGE/);
-  assert.equal(delivered.length,1);
+  assert.equal(delivered.length,2);
+});
+
+test('deselection prevents cache reuse and delivery even when a lease was valid',async()=>{
+  const job=await claim();
+  assert.equal(typeof job.group_generation,'number');
+  assert.equal((await work({op:'outcome',id:job.id})).snapshot,job.snapshot);
+  await query('UPDATE groups SET selected=false WHERE id=$1',[gid]);
+  assert.equal((await work({op:'outcome',id:job.id})).snapshot,null);
+  assert.equal((await act(job,'finish',{items:facts})).status,'stale');
+  t+=181;
+  assert.equal((await claim()).status,'idle');
+  assert.equal(delivered.length,0);
+});
+
+test('a proxy error without a Telegram response gets only one replay',async()=>{
+  const unavailable=async(method,body)=>{
+    if(method==='sendMessage')return send(method,body);
+    throw Object.assign(Error('upstream'),{httpStatus:502});
+  };
+  const job=await claim();
+  assert.equal((await act(job,'finish',{items:facts},{send:unavailable})).status,'queued');
+  t+=600;
+  assert.equal((await act(await claim(),'finish',{items:facts},{send:unavailable})).status,'unknown');
+  t+=7200;
+  assert.equal((await claim()).status,'idle');
+  assert.equal(alerts.length,1);
 });

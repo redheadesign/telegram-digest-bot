@@ -58,9 +58,11 @@ test('two chats, pause, out-of-order edit, consent invalidation and Telegram ret
  const otherLease={id:other.id,lease:other.lease};
  assert.equal((await run({...otherLease,op:'defer',reason:'codex'})).status,'queued');
  const held=(await pg.query('SELECT lease_end FROM jobs WHERE id=$1',[other.id])).rows[0];
- assert.equal(Number(held.lease_end),t+86400);
+ assert.equal(Number(held.lease_end),t+600);
+ assert.equal((await run({op:'status'})).defer_until,undefined);
+ t+=599;
  assert.equal((await run({op:'claim',cloudOnly:true})).status,'idle');
- t+=86400;
+ t+=1;
  assert.equal((await run({op:'claim',cloudOnly:true})).id,other.id);
  }finally{await pg.close();}
 });

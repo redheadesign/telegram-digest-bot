@@ -28,7 +28,7 @@ test('missed scheduled windows produce one digest per group and safely extend in
     deliveries.push(body.chat_id);return {message_id:123};
   }});
   for(const [i,gid] of groups.entries()){
-    await pg.query('INSERT INTO groups(id,title,active,member,cursor_at,next_at) VALUES($1,$2,true,true,$3,$4)',
+    await pg.query('INSERT INTO groups(id,title,selected,active,member,cursor_at,next_at) VALUES($1,$2,true,true,true,$3,$4)',
       [gid,'Fixture',first-DAY,i===0?first:first+DAY]);
     await pg.query('INSERT INTO authors VALUES($1,$2,$3)',[gid,'8',first-DAY]);
     await seedMessages(pg,c,gid,'8',first-30,55);
@@ -129,7 +129,7 @@ test('a memes-only edition retains captions on a definitive media rejection and 
   const db=fn=>pg.transaction(tx=>fn(async(s,p=[])=>(await tx.query(s,p)).rows));
   const c=cipher(Buffer.alloc(32,2).toString('base64')),gid='-1000000000012';
   let t=epoch('2026-11-27T16:00Z');
-  await pg.query("INSERT INTO groups(id,title,active,member,cursor_at,next_at,illustration_style) VALUES($1,'unused',true,true,$2,$3,'red_ink')",[gid,t-DAY,t]);
+  await pg.query("INSERT INTO groups(id,title,selected,active,member,cursor_at,next_at,illustration_style) VALUES($1,'unused',true,true,true,$2,$3,'red_ink')",[gid,t-DAY,t]);
   await pg.query("INSERT INTO authors VALUES($1,'8',$2)",[gid,t-DAY]);
   const sends=[];
   const action=input=>workerAction(input,{db,c,t,owner:'123',send:async(m,body)=>{
@@ -207,7 +207,13 @@ test('actual PostgreSQL workflow: ownership, membership, consent, timezone, chec
  await seedMessages(pg,c,gid,'456',t+1,50);
  t+=86400;const j3=await action({op:'claim'});assert.equal(j3.status,'job');
  const result=await action({id:j3.id,lease:j3.lease,op:'finish',items:[{kind:'decision',id:5,quote:'Отменили перенос',text:'Отменили перенос'}]},async()=>{throw Error('lost acknowledgement')});
- assert.equal(result.status,'unknown');assert.equal((await action({op:'claim'})).status,'idle');
+ assert.equal(result.status,'queued');
+ assert.equal((await action({op:'claim'})).status,'idle');
+ t+=600;
+ const replay=await action({op:'claim'});
+ assert.equal(replay.id,j3.id);
+ const lost=await action({id:replay.id,lease:replay.lease,op:'finish',items:[{kind:'decision',id:5,quote:'Отменили перенос',text:'Отменили перенос'}]},async()=>{throw Error('lost acknowledgement')});
+ assert.equal(lost.status,'unknown');assert.equal((await action({op:'claim'})).status,'idle');
  const prompt=await button('retry'), confirm=prompt.reply_markup.inline_keyboard[0][0].callback_data;
  assert.match(confirm,/^confirmretry:/);
  assert.match((await press(confirm)).text,/снова в очереди/);

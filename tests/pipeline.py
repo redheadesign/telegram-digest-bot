@@ -40,4 +40,10 @@ def fake_model(path, payload, **kwargs):
 
 with patch.object(provider, "secret", return_value=key), patch.object(provider, "api", fake_model):
     status = main.tick()
+    if step == "digest":
+        assert status == "queued", status
+        assert len(main.ready.entries) == 1
+        with patch.object(provider, "api", side_effect=AssertionError("unexpected regeneration")):
+            status = main.tick()
+        assert not main.ready.entries
     assert status == ("idle" if step == "again" else "sent"), status

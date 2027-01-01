@@ -33,7 +33,7 @@ The [editorial instructions](../worker/summary.py#L15-L79) ask the model to dist
 }
 ```
 
-- The [worker](../worker/main.py#L107-L135) processes long conversations in batches. Earlier topics and parent messages provide context. Each new fact needs a source in its current batch.
+- The [worker](../worker/main.py#L168-L195) processes long conversations in batches. Earlier topics and parent messages provide context. Each new fact needs a source in its current batch.
 - [Validation](../worker/summary.py#L106-L137) checks the source ID, verbatim quote and numbers in the sentence. A visual observation needs an image description and an empty quote. A valid empty list can represent a quiet conversation. If every proposed fact fails, the worker asks once for corrections.
 - The [formatter](../cloud/lib/digest-format.mjs) groups related facts under a shared heading. Where possible it links the anchor to the source. `show_quote` requests a visible quote. Validation cannot guarantee that the model understood every message.
 
@@ -47,7 +47,7 @@ The [editorial instructions](../worker/summary.py#L15-L79) ask the model to dist
 {"items":[{"slot":0,"scene":"Two hikers try to carry a giant clock across a narrow bridge. Its long hand catches on the railing."}]}
 ```
 
-The [art prompts](../worker/gazette.py#L15-L69) describe two styles. `gazette` uses one accent palette per issue. `red_ink` uses scarlet and black, a vampire and a castle. The [renderer](../worker/gazette.py#L442-L504) checks the ink balance and, when available, compares two readings of a thumbnail. It can redraw once. The [meme editor](../worker/gazette.py#L260-L312) separately selects up to three jokes with evidence from the conversation. A failed drawing can be [delivered later](../cloud/lib/late-art.mjs) as a reply without reposting the text.
+The [art prompts](../worker/gazette.py#L15-L69) describe two styles. `gazette` uses one accent palette per issue. `red_ink` uses scarlet and black, a vampire and a castle. The [renderer](../worker/gazette.py#L442-L504) checks the ink balance and, when available, compares two readings of a thumbnail. It can redraw once. The [meme editor](../worker/gazette.py#L260-L312) separately selects up to three jokes with evidence from the conversation. If a drawing is late, the bot [edits the original digest](../cloud/lib/late-art.mjs) to place it under its heading or in the meme carousel.
 
 ## Change a prompt safely
 

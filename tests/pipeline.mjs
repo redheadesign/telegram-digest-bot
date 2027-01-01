@@ -17,8 +17,18 @@ const owner='11', botId='22', gid='-100987';
 const en=process.env.BOT_LANGUAGE==='en';
 let t=Math.floor(Date.now()/1000), seq=1;
 const posts=[];
+let interrupted=false;
 const send=async(method,body)=>{
-  if (method==='sendRichMessage'||method==='sendPhoto') posts.push({method,body});
+  assert.notEqual(method,'sendPhoto');
+  if(method==='sendRichMessage'&&!interrupted){
+    interrupted=true;
+    t+=601; // Advance only the test clock for the next worker poll.
+    throw new TypeError('simulated dropped connection');
+  }
+  if (method==='sendRichMessage'||method==='editMessageText') posts.push({method,body});
+  if (method==='editMessageText') return {
+    message_id:501,chat:{id:gid},rich_message:{blocks:[{type:'photo',photo:[{file_id:'telegram_photo'}]}]}
+  };
   return {message_id:501};
 };
 const ctx={db,c,owner,botId,workerKey,send,clock:()=>t};
@@ -50,6 +60,7 @@ try {
   server.listen(0,'127.0.0.1');
   await once(server,'listening');
   await worker('digest');
+  assert.equal(interrupted,true);
   assert.deepEqual(posts.map(p=>p.method),['sendRichMessage']);
   assert.ok(posts[0].body.rich_message.markdown.includes(en?'Friday':'пятницу'));
   assert.equal((await pg.query('select * from messages')).rows.length,0);
@@ -57,10 +68,18 @@ try {
   t+=601;
   await worker('retry');
   await worker('again');
-  assert.deepEqual(posts.map(p=>p.method),['sendRichMessage','sendPhoto']);
-  assert.equal(JSON.parse(posts[1].body.get('reply_parameters')).message_id,501);
-  assert.ok(posts[1].body.get('photo').size>100);
-  console.log((en?'en':'ru')+' · 51 posts → one digest → one delayed picture, no duplicate');
+  assert.deepEqual(posts.map(p=>p.method),['sendRichMessage','editMessageText']);
+  const form=posts[1].body;
+  assert.equal(form.get('message_id'),'501');
+  assert.equal(form.get('chat_id'),gid);
+  assert.equal(form.has('reply_parameters'),false);
+  assert.ok(form.get('late0').size>100);
+  const rich=JSON.parse(form.get('rich_message'));
+  assert.ok(rich.html.includes(en?'Friday':'пятницу'));
+  assert.ok(rich.html.includes('tg://photo?id=late0'));
+  assert.equal(rich.media[0].media.media,'attach://late0');
+  assert.equal((await pg.query('select * from late_art where body is not null')).rows.length,0);
+  console.log((en?'en':'ru')+' · 51 posts → automatic retry → one digest → original post edited, no reply');
 } finally {
   server.close();
   await pg.close();

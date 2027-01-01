@@ -69,7 +69,7 @@ For a first test, use an isolated group with invented messages and delivery to y
 
 ## Language, images and recovery
 
-Change `BOT_LANGUAGE=en` to `BOT_LANGUAGE=ru` in `.env`, or vice versa. Run `docker compose up -d` and send `/start` again. Menus, notifications, headings, summaries and meme captions follow this installation-wide setting. Evidence quotes keep their original language. Existing Telegram messages stay as sent.
+Change `BOT_LANGUAGE=en` to `BOT_LANGUAGE=ru` in `.env`, or vice versa. Run `docker compose up -d` and send `/start` again. Menus, notifications, headings, summaries and meme captions follow this installation-wide setting. Evidence quotes keep their original language. Changing the language does not translate earlier digests.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
@@ -79,9 +79,13 @@ Change `BOT_LANGUAGE=en` to `BOT_LANGUAGE=ru` in `.env`, or vice versa. Run `doc
 
 [See the editorial rules, image prompts and a worked example](docs/PROMPTS.md). Verify important facts against the original messages.
 
-If a drawing fails, the worker sends the finished text and retries the missing drawing separately. It replies to the original digest without resending the text. Generation retries start after about ten minutes, with up to three attempts within 24 hours and the original retention limit. If Telegram **does not confirm delivery**, check the destination before pressing **Retry delivery…**. Blindly resending could post a duplicate.
+**Late illustrations.** The bot publishes the text with any finished drawings. As the remaining pictures become available, it edits the original post to place them under their headings or in the meme carousel. It can retry each missing picture up to three times within 24 hours, while the source data is still eligible.
+
+**Automatic retries.** Temporary failures trigger up to eight attempts in total. If Telegram might have accepted a post but the confirmation was lost, the bot schedules **one retry after 10 minutes**. This can create a duplicate if the first post went through. If the bot stops retrying, check the destination before choosing **Retry delivery…**. See [retry timing and limits](docs/OPERATIONS.md#automatic-retries).
 
 ## Update safely
+
+This update needs no database migration. Older jobs that would have sent pictures as replies lack the original post template. The bot discards those jobs and leaves the published digests intact.
 
 Use the same directory and Compose project name so the database and login volumes stay attached. Keep your changes in `.env` and `.secrets/`. Back up your settings, secrets, database and login volume on encrypted storage before upgrading. Check the [release notes](https://github.com/redheadesign/telegram-digest-bot/releases) for migration instructions.
 

@@ -1,6 +1,7 @@
 """Long-running local queue worker. Only fixed event codes go to stdout."""
 import hashlib
 import http.client
+import json
 import os
 from pathlib import Path
 import re
@@ -28,6 +29,66 @@ class Stale(Exception):
 
 def flag(name, default=False):
     return os.getenv(name, str(default)).lower() == "true"
+
+
+class ReadyIssues:
+    """Keep only finished payloads in RAM between server-authorized attempts."""
+    LIMIT = 4
+    MAX_BYTES = 3 * 1024 * 1024
+    MAX_AGE = 24 * 3600
+
+    def __init__(self):
+        self.entries = {}
+
+    def prune(self, api=None):
+        now = time.time()
+        for key, (scope, expires, _) in list(self.entries.items()):
+            if expires <= now:
+                del self.entries[key]
+            elif api is not None:
+                # The queue can revoke an issue or confirm delivery while the
+                # worker is offline. No message content is exchanged here.
+                outcome = api({"op": "outcome", "id": key})
+                if outcome.get("snapshot") != scope[0] or outcome.get("status") not in (
+                        "queued", "running", "sending"):
+                    del self.entries[key]
+
+    @staticmethod
+    def scope(job, profile):
+        snapshot, generation = job.get("snapshot"), job.get("group_generation")
+        style = job.get("illustration_style")
+        if (not isinstance(snapshot, str) or not re.fullmatch(r"[a-f0-9]{64}", snapshot)
+                or type(generation) is not int or style not in ("gazette", "red_ink")
+                or type(job.get("illustrations")) is not bool or type(job.get("meme_gallery")) is not bool):
+            return None
+        return (snapshot, generation, profile, ai.IMAGE_MODEL, gazette.art_profile(style),
+                job["illustrations"], job["meme_gallery"], flag("ILLUSTRATIONS", True), flag("MEMES", True))
+
+    def load(self, job, scope):
+        entry = self.entries.get(job["id"])
+        if entry:
+            previous, expires, payload = entry
+            if previous == scope and time.time() < min(expires, job["expires"]):
+                return json.loads(payload)
+            self.discard(job)
+        return None
+
+    def keep(self, job, scope, payload):
+        if scope is None or job["id"] in self.entries:
+            return  # A retry cannot extend the original deadline.
+        now = time.time()
+        data = summary.encode(payload).encode()
+        if job["expires"] <= now or len(data) > self.MAX_BYTES:
+            return
+        if len(self.entries) >= self.LIMIT:
+            del self.entries[next(iter(self.entries))]
+        self.entries[job["id"]] = (scope, min(job["expires"], now + self.MAX_AGE), data)
+
+    def discard(self, job):
+        self.entries.pop(job["id"], None)
+
+
+ready = ReadyIssues()
 
 
 def rpc(payload):
@@ -203,12 +264,13 @@ def issue(job, lease, directory):
             stories = gazette.plan(CLI, items, style)
         except FAILURES:
             # Keep only a plain heading. Do not retain source messages or quotes.
-            title = next((fact["topic"] for fact in items if
-                          re.fullmatch(r"[\w ,!?'‘’“”«»–—-]{3,60}", fact.get("topic", ""))
-                          and not re.search(r"\d{5}", fact["topic"])), "")
+            titles = (fact.get("topic", "").strip() for fact in items if fact.get("kind") != "extract")
+            title = next((s for s in titles if any(ch.isalpha() for ch in s)
+                          and re.fullmatch(r"[\w ,.+()'/«»‘’“”&–—‑?!:-]{1,60}", s)
+                          and not re.search(r"\d{5}|www\.|[a-z\d-]+\.[a-z]{2,}", s, re.I)), "")
             if title:
                 payload["pending_art"].append({
-                    "slot": "art:0", "style": style, "issue": job["id"], "subject": title,
+                    "slot": "art:0", "style": style, "issue": job["id"], "subject": title, "topic": title,
                 })
             print("art_plan_unavailable", flush=True)
     if style == "red_ink" and (stories or jokes):
@@ -225,6 +287,10 @@ def issue(job, lease, directory):
                 continue
             lease.check()
             art = {"slot": f"{kind}:{index}", "style": style, "issue": job["id"]}
+            # Story slots follow the planner's selection, not the order of
+            # headings in the final post. Meme slots index the captions above.
+            if kind == "art":
+                art["topic"] = entry["topic"]
             art.update({k: entry[k] for k in ("scene", "reading", "foil") if k in entry})
             if not payload["pending_art"]:
                 try:
@@ -241,6 +307,7 @@ def issue(job, lease, directory):
 
 
 def tick(api=rpc):
+    ready.prune()
     if ai.PROVIDER not in ("codex", "openai"):
         raise ValueError("Unsupported provider")
     profile = hashlib.sha256(summary.encode([
@@ -250,6 +317,7 @@ def tick(api=rpc):
     job = api({"op": "claim", "claim_key": secrets.token_hex(16),
                "profile": profile, "paged": True, "cloudOnly": True})
     if job["status"] not in ("job", "art"):
+        ready.prune(api)
         return "idle"
     late = job["status"] == "art"
     with Lease(job, api) as lease, tempfile.TemporaryDirectory(prefix="issue-") as work:
@@ -258,14 +326,33 @@ def tick(api=rpc):
             if late:
                 payload = {"jpeg": draw(job["art"], Path(work))}
             else:
-                payload = issue(job, lease, Path(work))
+                scope = ready.scope(job, profile)
+                payload = ready.load(job, scope)
+                if payload is None:
+                    payload = issue(job, lease, Path(work))
         except FAILURES as error:
             if late:
                 return lease.call("art_defer")["status"]
             limited = isinstance(error, ai.Unavailable) and error.reason == "limit"
             return lease.call("defer", reason="quota" if limited else "engine_error")["status"]
-        # A lost response to finish must not trigger a replay, including after process restart.
-        return lease.call("art_finish" if late else "finish", **payload)["status"]
+        # A heartbeat after the queue starts delivery could report a stale
+        # lease. Only the queue decides if another attempt is safe.
+        lease.stop.set()
+        if late:
+            return lease.call("art_finish", **payload)["status"]
+        try:
+            status = lease.call("finish", **payload)["status"]
+        except Stale:
+            ready.discard(job)
+            raise
+        except FAILURES:
+            ready.keep(job, scope, payload)
+            raise
+        if status == "queued":
+            ready.keep(job, scope, payload)
+        else:
+            ready.discard(job)
+        return status
 
 
 def main():

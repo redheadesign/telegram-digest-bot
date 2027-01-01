@@ -215,17 +215,22 @@ export async function handleUpdate(q,u,{owner,c,t,directory}) {
   }
   if(adminButton && action==='stats') {
     const [pc]=await q('SELECT seen_at FROM digest_lock');
-    const rows=await q("SELECT g.*, (SELECT count(*) FROM messages m WHERE m.gid=g.id AND m.expires>$1) AS waiting, (SELECT count(*) FROM jobs j WHERE j.gid=g.id AND j.state IN ('running','queued')) AS pending, (SELECT count(*) FROM jobs j WHERE j.gid=g.id AND j.state='sent') AS delivered FROM groups g WHERE selected ORDER BY id",[t]);
+    const rows=await q("SELECT g.*, (SELECT count(*) FROM messages m JOIN authors au ON au.gid=m.gid AND au.uid=m.uid WHERE m.gid=g.id AND m.ts>=g.cursor_at AND m.ts<g.next_at AND m.expires>$1) AS waiting, (SELECT count(*) FROM jobs j WHERE j.gid=g.id AND j.state IN ('running','queued','sending')) AS pending, (SELECT count(*) FROM jobs j WHERE j.gid=g.id AND j.state='sent') AS delivered FROM groups g WHERE selected ORDER BY id",[t]);
     const hold=await readHold(q,t);
     const lines=[ui.lastSeen+
       (Number(pc.seen_at)?moscow(Number(pc.seen_at)):ui.notConnected)+holdText(hold)];
     for(const g of rows){
-      const [j]=await q('SELECT state,note,count,elapsed FROM jobs WHERE gid=$1 ORDER BY b DESC LIMIT 1',[g.id]);
+      const [j]=await q(`SELECT state,note,count,elapsed,lease_end,
+        EXISTS(SELECT 1 FROM late_art a WHERE a.job_id=jobs.id AND a.slot='edit:v2'
+          AND a.state IN ('queued','running','sending') AND a.expires>$2) AS waiting_art
+        FROM jobs WHERE gid=$1 ORDER BY b DESC LIMIT 1`,[g.id,t]);
       const states={queued:ui.queued,running:ui.running,sending:ui.sending,sent:ui.sent,empty:ui.empty,unknown:ui.unknown,failed:ui.failed,cancelled:ui.cancelled,expired:ui.expired};
+      if(j?.state==='queued'&&Number(j.lease_end)>t)states.queued=ui.retryAt+moscow(Number(j.lease_end));
+      if(j?.waiting_art)states.sent=ui.updatingArt;
       const scheduled=localTime(g.next_at,g.zone);
       const next=g.active ? (Number(g.next_at)<=t?ui.waiting:ui.next)+scheduled+' '+g.zone : ui.inactive;
       const messageUnit=Number(j?.count)===1?ui.oneMessage:ui.messages;
-      lines.push(c.read('group:'+g.id,g.title)+ui.buffered+g.waiting+ui.waitingJobs+g.pending+ui.sevenDays+g.delivered+' · '+(j?(states[j.state]||j.state)+' ('+j.count+messageUnit+j.elapsed+ui.seconds+jobNote(j.note):ui.noReports)+next);
+      lines.push(c.read('group:'+g.id,g.title)+ui.buffered+g.waiting+ui.threshold+MIN_MESSAGES+')'+ui.waitingJobs+g.pending+ui.sevenDays+g.delivered+' · '+(j?(states[j.state]||j.state)+' ('+j.count+messageUnit+j.elapsed+ui.seconds+jobNote(j.note):ui.noReports)+next);
     }
     return say(lines.join('\n').slice(0,3900),keyboard([...pauseButtons(hold),[[ui.menu,'home']]]));
   }

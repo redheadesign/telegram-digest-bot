@@ -54,9 +54,8 @@ export function memeCaption(value,source,gid){
   return linkedText(clean,clean,messageUrl(gid,source));
 }
 
-export function memeSection(slides,withImages,standalone=false){
+export function memeSection(slides,withImages,standalone=false,title=tr('Мемы дня','Memes of the day')){
   if(!slides.length)return '';
-  const title=tr('Мемы дня','Memes of the day');
   const parts=[standalone?'# '+title:'<h2>'+title+'</h2>'];
   const pictured=withImages?slides.filter(s=>s.photo):[];
   if(pictured.length){

@@ -2,10 +2,10 @@ import {DAY,nextBoundary,nonce,hash,telegramImage} from './base.mjs';
 import {render,memeCaption,memeSection} from './digest-format.mjs';
 import {locale} from './i18n.mjs';
 import {sourceScope,migrateGroup} from './forum.mjs';
-import {readHold,holdQueue,reserveAttempt,refundAttempt,attemptNumber,MAX_ATTEMPTS,
+import {readHold,holdQueue,reserveAttempt,refundAttempt,attemptNumber,MAX_ATTEMPTS,backoff,allowDeliveryReplay,
   prepareNotice,dispatchNotices} from './guard.mjs';
 import {artAction,claimArt,illustrationsEnabled,jpegBytes,memesEnabled,
-  rejectedPhotos,stageArt} from './late-art.mjs';
+  pendingArt,illustratedForm} from './late-art.mjs';
 export {render};
 export const MIN_MESSAGES=51;
 
@@ -18,7 +18,7 @@ export async function availableMessages(q,gid,a,b,t) {
 }
 
 export async function materialize(q,t,only=null) {
-  const gs=await q('SELECT * FROM groups WHERE active AND member AND next_at<=$1 AND ($2::text IS NULL OR id=$2)',[t,only]);
+  const gs=await q('SELECT * FROM groups WHERE active AND selected AND member AND next_at<=$1 AND ($2::text IS NULL OR id=$2)',[t,only]);
   for(const g of gs){
     const [pending]=await q("SELECT id,b,state,lease_end FROM jobs WHERE gid=$1 AND NOT manual AND state IN ('queued','running','sending') ORDER BY b,id LIMIT 1",[g.id]);
     if(pending&&(pending.state==='sending'||(pending.state==='running'&&Number(pending.lease_end)>t)||
@@ -96,7 +96,7 @@ function artwork(value){
 function memeSlides(value,messages,gid,files){
   if(!Array.isArray(value)||value.length>3)return [];
   const sources=new Map(messages.map(m=>[m.id,m])),ids=new Set(),captions=new Set(),slides=[];
-  for(const entry of value){
+  for(const [slot,entry] of value.entries()){
     const source=sources.get(entry?.sourceId);
     if(!source||source.prior||ids.has(source.id)||(!source.text&&!source.media))continue;
     const line=memeCaption(entry.caption,source,gid);
@@ -107,26 +107,9 @@ function memeSlides(value,messages,gid,files){
     const bytes=illustrationsEnabled()?jpegBytes(entry.jpeg):null;
     const photo=bytes?'meme'+(slides.length+1):null;
     if(photo)files.set(photo,bytes);
-    slides.push({line,photo});
+    slides.push({line,photo,slot});
   }
   return slides;
-}
-
-function illustratedForm(route,markdown,files){
-  const media=[];
-  const form=new FormData();
-  for(const [id,bytes] of files){
-    if(!markdown.includes('<img src="tg://photo?id='+id+'"/>'))continue;
-    form.append(id,new Blob([bytes],{type:'image/jpeg'}),id+'.jpg');
-    media.push({id,media:{type:'photo',media:'attach://'+id}});
-  }
-  if(!media.length)return null;
-  for(const [key,value] of Object.entries(route))form.append(key,String(value));
-  // Rich HTML with attached JPEGs is the same format used for the tested issue.
-  // The renderer emits only whitelisted HTML and two kinds of Markdown heading.
-  const html=markdown.replace(/^# (.+)$/m,'<h1>$1</h1>').replace(/^## (.+)$/gm,'<h2>$1</h2>');
-  form.append('rich_message',JSON.stringify({html,media,skip_entity_detection:true}));
-  return form;
 }
 
 // Keep only a fixed failure category. Never record URLs, response bodies,
@@ -134,6 +117,8 @@ function illustratedForm(route,markdown,files){
 export function deliveryProblem(error) {
   if ([400,401,403,404,409,413,429].includes(error?.code))return 'http_'+error.code;
   if (Number.isInteger(error?.code)&&error.code>=500&&error.code<600)return 'upstream_5xx';
+  if (Number.isInteger(error?.httpStatus)&&error.httpStatus>=500&&error.httpStatus<600)return 'gateway_5xx';
+  if (['ENOTFOUND','EAI_AGAIN','ECONNREFUSED','ENETUNREACH','EHOSTUNREACH','UND_ERR_CONNECT_TIMEOUT'].includes(error?.cause?.code))return 'connect';
   if (error?.name==='TimeoutError'||error?.name==='AbortError')return 'timeout';
   if (error instanceof SyntaxError)return 'invalid_response';
   if (error instanceof TypeError)return 'transport';
@@ -142,7 +127,7 @@ export function deliveryProblem(error) {
 
 export async function workerAction(input,{db,c,t,owner,send,fetchImage=telegramImage,log=()=>{}}) {
   if(['art_heartbeat','art_finish','art_defer'].includes(input.op)){
-    return artAction(input,{db,c,t,owner,send});
+    return artAction(input,{db,c,t,owner,send,log});
   }
   const notices=[];
   async function fail(q,j,problem,note,hold=null){
@@ -167,8 +152,11 @@ export async function workerAction(input,{db,c,t,owner,send,fetchImage=telegramI
       return {status:'pruned',...counts};
     }
     if(input.op==='outcome'){
-      const [job]=await q('SELECT state FROM jobs WHERE id=$1',[String(input.id||'')]);
-      return {status:job?.state||'stale'};
+      const [job]=await q(`SELECT j.state,CASE WHEN g.active AND g.member AND g.selected
+        AND j.state IN ('queued','running','sending') AND j.expires>$2 AND j.parts_exp>$2
+        THEN j.snapshot END AS snapshot FROM jobs j JOIN groups g ON g.id=j.gid
+        WHERE j.id=$1`,[String(input.id||''),t]);
+      return {status:job?.state||'stale',snapshot:job?.snapshot??null};
     }
     if(input.op==='status'){
       const [pc]=await q('SELECT seen_at FROM digest_lock WHERE id=1');
@@ -179,7 +167,8 @@ export async function workerAction(input,{db,c,t,owner,send,fetchImage=telegramI
              WHEN note='Истекло время ответа облачной модели' THEN 'inference_timeout'
              WHEN note='Ошибка обработки облачной моделью' THEN 'engine_error'
              WHEN note='Ошибка обмена с сервером' THEN 'service'
-             WHEN note='Облачная модель: повтор через сутки' THEN 'codex' WHEN note='Лимит модели' THEN 'quota'
+             WHEN note IN ('Облачная модель: повтор через сутки','Повтор обработки модели') THEN 'codex'
+             WHEN note='Повтор доставки' THEN 'delivery_retry' WHEN note='Лимит модели' THEN 'quota'
              WHEN note='Пауза очереди' THEN 'pause'
              WHEN state='failed' AND note<>'Проверьте права отправки' THEN 'attempts_exhausted'
              WHEN note='Проверьте права отправки' THEN 'delivery_rejected' END AS wait_reason`;
@@ -189,6 +178,8 @@ export async function workerAction(input,{db,c,t,owner,send,fetchImage=telegramI
         (coalesce(g.telegram_id,g.id)::bigint BETWEEN -1997852516352 AND -1000000000001) AS source_links,
         g.forum,g.dest_thread,(g.telegram_id IS NOT NULL) AS migrated,
         (SELECT count(*) FROM messages WHERE gid=g.id AND expires>$1) AS buffered,
+        (SELECT count(*) FROM messages m JOIN authors au ON au.gid=m.gid AND au.uid=m.uid
+         WHERE m.gid=g.id AND m.ts>=g.cursor_at AND m.ts<g.next_at AND m.expires>$1) AS eligible,
         (SELECT count(*) FROM published_facts WHERE gid=g.id AND expires>$1) AS retained_facts,
         (SELECT count(*) FROM jobs WHERE gid=g.id AND state IN ('queued','running','sending')) AS pending,
         last_job.state AS last_scheduled_state,last_job.b AS last_scheduled_end,last_job.count AS last_input_count
@@ -201,18 +192,23 @@ export async function workerAction(input,{db,c,t,owner,send,fetchImage=telegramI
     if(input.op==='claim'){
       const hold=await readHold(q,t);
       if(hold)return {status:'idle',...hold};
-      const [lost]=await q(`UPDATE jobs SET state='unknown',lease=NULL,note='Проверьте историю Telegram'
-        WHERE id=(SELECT id FROM jobs WHERE state='sending' AND lease_end<$1 ORDER BY b,id LIMIT 1)
-        RETURNING id,gid,b`,[t]);
+      const [lost]=await q(`SELECT id,gid,b,sent_id,expires FROM jobs WHERE state='sending'
+        AND lease_end<$1 AND sent_id IS NULL ORDER BY b,id LIMIT 1`,[t]);
       if(lost){
         log('delivery_expired_sending_marker');
-        await prepareNotice(q,notices,t,lost,'unknown');
+        if(await allowDeliveryReplay(q,lost,t)){
+          await q("UPDATE jobs SET state='queued',lease=NULL,lease_end=$2,note='Повтор доставки' WHERE id=$1",[lost.id,t+600]);
+          log('delivery_auto_retry');
+        }else{
+          await q("UPDATE jobs SET state='unknown',lease=NULL,lease_end=0,note='Проверьте историю Telegram' WHERE id=$1",[lost.id]);
+          await prepareNotice(q,notices,t,lost,'unknown');
+        }
       }
       await materialize(q,t);
       const profile=String(input.profile||'').slice(0,64);
       const claimKey=/^[a-f0-9]{32}$/.test(input.claim_key)?input.claim_key:'';
       for(let i=0;i<30;i++){
-        const [j]=await q(`SELECT j.*,g.zone,g.telegram_id,g.illustration_style FROM jobs j JOIN groups g ON g.id=j.gid WHERE g.active AND g.member AND (
+        const [j]=await q(`SELECT j.*,g.zone,g.telegram_id,g.illustration_style,g.generation AS group_generation FROM jobs j JOIN groups g ON g.id=j.gid WHERE g.active AND g.member AND g.selected AND j.sent_id IS NULL AND j.expires>$1 AND (
           (j.state='queued' AND (j.lease_end<=$1 OR ($7 AND $5<>'' AND j.profile<>$5 AND j.note IN ('Недостаточно RAM','Облачная модель недоступна','Ошибка обработки облачной моделью','Истекло время ответа облачной модели')) OR ($4 AND (j.note='Недостаточно RAM' OR
             ($5<>'' AND j.profile<>$5 AND j.note IN ('Облачная модель недоступна','Ошибка обработки облачной моделью','Истекло время ответа облачной модели'))))))
           OR (j.state='running' AND (j.lease_end<=$1 OR (j.id=$2 AND j.lease=$3) OR j.lease=$6)))
@@ -239,12 +235,12 @@ export async function workerAction(input,{db,c,t,owner,send,fetchImage=telegramI
         const parts=j.profile===profile && j.snapshot===s.finger && j.parts && Number(j.parts_exp)>t ? c.read('job:'+j.id,j.parts):[];
         const started=j.state==='running'&&j.lease===lease?j.first_at:t;
         await q("UPDATE jobs SET state='running',note='',snapshot=$2,lease=$3,lease_end=$4,first_at=$5,count=$6,parts=$7,parts_exp=$8,profile=$9 WHERE id=$1",[j.id,s.finger,lease,t+180,started,s.messages.length,parts.length?j.parts:null,s.expires,profile]);
-        return {status:'job',id:j.id,lease,snapshot:s.finger,expires:s.expires,illustrations:illustrationsEnabled(),
+        return {status:'job',id:j.id,lease,group_generation:j.group_generation,snapshot:s.finger,expires:s.expires,illustrations:illustrationsEnabled(),
           illustration_style:j.illustration_style,meme_gallery:memesEnabled(),...(input.paged===true?packet(s,parts):{messages:s.messages,parts})};
       }
       return {status:'idle'};
     }
-    const [j]=await q("SELECT j.*,g.zone,g.dest,g.dest_thread,g.history_from,g.telegram_id FROM jobs j JOIN groups g ON g.id=j.gid WHERE j.id=$1 AND j.lease=$2 AND j.state='running' AND g.active AND g.member AND j.lease_end>$3",[String(input.id||''),String(input.lease||''),t]);
+    const [j]=await q("SELECT j.*,g.zone,g.dest,g.dest_thread,g.history_from,g.telegram_id FROM jobs j JOIN groups g ON g.id=j.gid WHERE j.id=$1 AND j.lease=$2 AND j.state='running' AND g.active AND g.member AND g.selected AND j.sent_id IS NULL AND j.expires>$3 AND j.lease_end>$3",[String(input.id||''),String(input.lease||''),t]);
     if(!j)return {status:'stale'};
     if(input.op==='image'){
       if(!Number.isSafeInteger(input.mid)||!Number.isSafeInteger(input.version))return {status:'invalid'};
@@ -268,17 +264,17 @@ export async function workerAction(input,{db,c,t,owner,send,fetchImage=telegramI
     }
     if(input.op==='defer'){
       const reasons={memory:'Недостаточно RAM',model:'Облачная модель недоступна',inference_timeout:'Истекло время ответа облачной модели',
-        engine_error:'Ошибка обработки облачной моделью',service:'Ошибка обмена с сервером',codex:'Облачная модель: повтор через сутки',quota:'Лимит модели'};
+        engine_error:'Ошибка обработки облачной моделью',service:'Ошибка обмена с сервером',codex:'Повтор обработки модели',quota:'Лимит модели'};
       const reason=typeof input.reason==='string'&&Object.hasOwn(reasons,input.reason)?input.reason:'engine_error';
       const count=await attemptNumber(q,j.id);
-      const global=reason==='codex'||reason==='quota';
-      const terminal=count>=(global?2:MAX_ATTEMPTS);
-      const wait=global?DAY:count<=1?600:3600;
-      const note=terminal&&reason==='codex'?'Модель недоступна':reasons[reason];
+      const quota=reason==='quota';
+      const terminal=count>=MAX_ATTEMPTS;
+      const wait=quota?Math.min(21600,3600*2**Math.max(0,count-1)):backoff(count);
+      const note=reasons[reason];
       // Requeue before pausing other work so this job's failed attempt stays
-      // charged. Neither the old lease nor a second Windows instance can retry.
+      // charged. A second worker cannot retry before the delay expires.
       await q("UPDATE jobs SET state='queued',lease=NULL,lease_end=$2,note=$3 WHERE id=$1",[j.id,t+wait,note]);
-      const hold=global?await holdQueue(q,t,reason):null;
+      const hold=quota?await holdQueue(q,t,reason,wait):null;
       if(terminal)return fail(q,j,reason,note+'. Попытки исчерпаны',hold);
       if(hold)await prepareNotice(q,notices,t,j,reason,hold,false);
       return {status:'queued',...hold};
@@ -303,28 +299,29 @@ export async function workerAction(input,{db,c,t,owner,send,fetchImage=telegramI
     const slides=memeSlides(memesEnabled()?input.memes:[],s.messages,gid,files);
     const richTail=memeSection(slides,true);
     const plainTail=memeSection(slides,false);
-    const reserve=Math.max(Buffer.byteLength(richTail),Buffer.byteLength(plainTail))+2;
+    // Reserve space for the HTML heading and late photos, including slideshow tags.
+    const extra=input.pending_art?.length?512:files.size?16:0;
+    const reserve=(slides.length?Math.max(Buffer.byteLength(richTail),Buffer.byteLength(plainTail))+2:0)+extra;
     const body=quiet?'':render(input.items,s.messages,gid,Number(j.a),Number(j.b),j.zone,
-      Number(j.a)<Math.max(t-8*DAY,Number(j.history_from))||cap.length||covered.length,[],photos,slides.length?reserve:0);
+      Number(j.a)<Math.max(t-8*DAY,Number(j.history_from))||cap.length||covered.length,[],photos,reserve);
     if(!body&&!slides.length){
       await q("UPDATE jobs SET state='empty',parts=NULL,lease=NULL,lease_end=0 WHERE id=$1",[j.id]);
       return {status:'empty'};
     }
     const expires=Math.min(Number(j.parts_exp),s.expires);
-    await stageArt(q,c,t,owner,{...j,parts_exp:expires},input.pending_art);
     await q("UPDATE jobs SET state='sending',parts=NULL,lease_end=$2,elapsed=$3,parts_exp=$4 WHERE id=$1",
       [j.id,t+90,Math.max(0,t-Number(j.first_at)),expires]);
     const plainBody=body.replace(/^<img src="tg:\/\/photo\?id=illustration[1-3]"\/>\n\n/gm,'');
     const markdown=body?[body,richTail].filter(Boolean).join('\n\n'):memeSection(slides,true,true);
     const plain=body?[plainBody,plainTail].filter(Boolean).join('\n\n'):memeSection(slides,false,true);
-    return {status:'send',id:j.id,lease:j.lease,gid:j.gid,a:j.a,b:j.b,markdown,plain,files};
+    return {status:'send',id:j.id,lease:j.lease,gid:j.gid,a:j.a,b:j.b,markdown,plain,files,slides,body};
   });
   if(notices.length)await dispatchNotices(notices,owner,send);
   if(result.status==='fetch')return fetchImage(result.file);
   if(result.status!=='send')return result;
   // The durable sending marker precedes the external side effect. A lost acknowledgement is never retried blindly.
   const delivered=await db(async q=>{
-    const [job]=await q("SELECT j.*,g.telegram_id,g.forum,g.dest,g.dest_thread FROM jobs j JOIN groups g ON g.id=j.gid WHERE j.id=$1 AND j.lease=$2 AND j.state='sending' AND g.active AND g.member",[result.id,result.lease]);
+    const [job]=await q("SELECT j.*,g.telegram_id,g.forum,g.dest,g.dest_thread FROM jobs j JOIN groups g ON g.id=j.gid WHERE j.id=$1 AND j.lease=$2 AND j.state='sending' AND j.sent_id IS NULL AND g.active AND g.member AND g.selected",[result.id,result.lease]);
     if(!job)return {status:'stale'};
     if(await readHold(q,t)){
       // We still own the pre-send marker and have not called Telegram yet.
@@ -333,21 +330,22 @@ export async function workerAction(input,{db,c,t,owner,send,fetchImage=telegramI
       return {status:'stale'};
     }
     if((await snapshot(q,job,t,c)).finger!==job.snapshot)return refreshSnapshot(q,job,'stale');
-    let state='sent',note='',retry=0,mid=null,plainFallback=false;
+    let state='sent',note='',retry=0,mid=null,plainFallback=false,message;
     const route=job.dest==='owner'?{chat_id:owner}:{chat_id:job.telegram_id||job.gid,
       ...(job.forum&&job.dest_thread&&{message_thread_id:job.dest_thread})};
     const text=()=>send('sendRichMessage',{...route,rich_message:{markdown:result.plain,skip_entity_detection:true}});
     try{
       const form=illustratedForm(route,result.markdown,result.files);
       if(form){
-        try{mid=(await send('sendRichMessage',form,21000)).message_id;}
+        try{message=await send('sendRichMessage',form,21000);}
         catch(e){
           if(e.migrate||![400,403].includes(e.code))throw e;
           log('delivery_plain_fallback_'+deliveryProblem(e));
           plainFallback=true;
-          mid=(await text()).message_id;
+          message=await text();
         }
-      }else mid=(await text()).message_id;
+      }else message=await text();
+      mid=message?.message_id;
       if(!Number.isSafeInteger(mid)||mid<=0){
         log('delivery_missing_message_id');
         mid=null;state='unknown';note='Проверьте историю Telegram';
@@ -359,13 +357,28 @@ export async function workerAction(input,{db,c,t,owner,send,fetchImage=telegramI
         state='queued';retry=t;note='Группа преобразована';
       }else if(e.code===429){state='queued';retry=t+Math.max(1,Number(e.retry)||30);note='Лимит Telegram';}
       else if(e.code===403||e.code===400){state='failed';note='Проверьте права отправки';}
-      else {state='unknown';note='Проверьте историю Telegram';}
+      else if(['connect','upstream_5xx'].includes(deliveryProblem(e))){
+        state='queued';retry=t+backoff(await attemptNumber(q,job.id));note='Повтор доставки';
+      }else {state='unknown';note='Проверьте историю Telegram';}
+    }
+    if(state==='unknown'&&await allowDeliveryReplay(q,job,t)){
+      state='queued';retry=t+600;note='Повтор доставки';
     }
     if(state==='queued'&&await attemptNumber(q,job.id)>=MAX_ATTEMPTS){
       return fail(q,job,note==='Лимит Telegram'?'throttled':'service',note+'. Попытки исчерпаны');
     }
-    if(state==='sent'&&plainFallback){
-      await stageArt(q,c,t,owner,job,rejectedPhotos(result.markdown,result.files),true);
+    if(state==='queued')log('delivery_auto_retry');
+    if(state==='sent'){
+      // Formatting a delayed edit must never turn a confirmed post into
+      // an interrupted send and cause a second publication.
+      let art=null;
+      try{
+        art=pendingArt(c,{...job,sent_id:mid},owner,t,input.pending_art,
+          plainFallback?result.files:null,result.markdown,{body:result.body,slides:result.slides,files:result.files,message});
+      }catch{log('art_template_failed');}
+      if(art)await q(`INSERT INTO late_art(id,job_id,slot,body,lease_end,expires)
+        VALUES($1,$2,'edit:v2',$3,$4,$5) ON CONFLICT(job_id,slot) DO NOTHING`,
+        [nonce(),job.id,art.body,art.next,art.expires]);
     }
     await q('UPDATE jobs SET state=$3,lease=NULL,sent_id=$4,note=$5,lease_end=$6 WHERE id=$1 AND lease=$2',[result.id,result.lease,state,mid,note,retry]);
     if(state==='failed'||state==='unknown')await prepareNotice(q,notices,t,job,state==='failed'?'rejected':'unknown');

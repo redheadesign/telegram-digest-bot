@@ -57,11 +57,14 @@ export async function telegram(method, body, timeout=9500) {
   let data;
   try {data=await r.json();}
   catch(error) {
-    if(r.status>=500)throw Object.assign(Error('Upstream error'),{code:r.status});
+    // A proxy error does not prove that Telegram rejected the send.
+    if(r.status>=500)throw Object.assign(Error('Upstream error'),{httpStatus:r.status});
     throw error;
   }
   if(data.ok)return data.result;
-  const e=Error('Telegram refused request');e.code=data.error_code;e.retry=data.parameters?.retry_after;e.migrate=data.parameters?.migrate_to_chat_id;throw e;
+  const e=Error('Telegram refused request');e.code=data.error_code;e.retry=data.parameters?.retry_after;e.migrate=data.parameters?.migrate_to_chat_id;
+  if(method==='editMessageText'&&data.error_code===400&&/^Bad Request: message is not modified\b/i.test(data.description||''))e.notModified=true;
+  throw e;
 }
 
 export async function telegramImage(file){

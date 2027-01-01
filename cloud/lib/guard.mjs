@@ -5,8 +5,11 @@ import {DAY,keyboard} from './base.mjs';
 // Non-numeric receipt IDs cannot collide with Telegram update IDs. Reuse the
 // existing unique key and scheduled expiry for bounded retry state.
 const holdIds=['dg:hold:manual','dg:hold:quota','dg:hold:codex'];
-const attempts=id=>[1,2,3].map(n=>'dg:try:'+n+':'+id);
-export const MAX_ATTEMPTS=3;
+export const MAX_ATTEMPTS=8;
+const attempts=id=>Array.from({length:MAX_ATTEMPTS},(_,i)=>'dg:try:'+(i+1)+':'+id);
+const params=keys=>keys.map((_,i)=>'$'+(i+1)).join(',');
+const ambiguous=id=>'dg:ambiguous:'+id;
+export const backoff=count=>[600,1200,2400,3600,7200,14400,21600][Math.min(6,Math.max(0,count-1))];
 const retention=9*DAY; // longer than either a job or its source messages
 export const later=[ui.snooze,'digest_later'];
 export const moscow=t=>localTime(t,'Europe/Moscow')+ui.msk;
@@ -17,16 +20,16 @@ export async function readHold(q,t){
   return row?{defer_reason:row.id.slice('dg:hold:'.length),defer_until:Number(row.expires)}:null;
 }
 
-export async function holdQueue(q,t,reason){
+export async function holdQueue(q,t,reason,seconds=DAY){
   const id='dg:hold:'+reason;
   if(!holdIds.includes(id))throw Error('Invalid pause');
   await q('DELETE FROM receipts WHERE id IN ($1,$2,$3)',holdIds);
-  await q('INSERT INTO receipts(id,expires) VALUES($1,$2)',[id,t+DAY]);
+  await q('INSERT INTO receipts(id,expires) VALUES($1,$2)',[id,t+seconds]);
   // Only release leases that are definitely pre-send. A sending marker can
   // represent an already delivered post with a missing acknowledgement.
   const stopped=await q("UPDATE jobs SET state='queued',lease=NULL,lease_end=0,note='Пауза очереди' WHERE state='running' RETURNING id");
   for(const job of stopped)await refundAttempt(q,job.id);
-  return {defer_reason:reason,defer_until:t+DAY};
+  return {defer_reason:reason,defer_until:t+seconds};
 }
 
 export async function resumeQueue(q,t,until){
@@ -40,7 +43,7 @@ export async function resumeQueue(q,t,until){
 
 export async function attemptNumber(q,id){
   const keys=attempts(id);
-  const rows=await q('SELECT id FROM receipts WHERE id IN ($1,$2,$3)',keys);
+  const rows=await q('SELECT id FROM receipts WHERE id IN ('+params(keys)+')',keys);
   return Math.max(0,...rows.map(row=>keys.indexOf(row.id)+1));
 }
 
@@ -57,9 +60,17 @@ export async function refundAttempt(q,id){
 }
 
 export async function resetAttempts(q,id){
-  // Only an explicit, confirmed owner retry starts a new bounded cycle.
-  await q('DELETE FROM receipts WHERE id IN ($1,$2,$3,$4,$5)',
-    [...attempts(id),'dg:notice:hold:'+id,'dg:notice:failed:'+id]);
+  const keys=[...attempts(id),ambiguous(id),'dg:notice:hold:'+id,'dg:notice:failed:'+id];
+  await q('DELETE FROM receipts WHERE id IN ('+params(keys)+')',keys);
+}
+
+// Telegram does not accept a client idempotency key for sendRichMessage.
+// The first ambiguous outcome gets one delayed replay, even across restarts.
+export async function allowDeliveryReplay(q,job,t){
+  if(job.sent_id!=null||Number(job.expires)<=t+600||await attemptNumber(q,job.id)>=MAX_ATTEMPTS)return false;
+  const rows=await q('INSERT INTO receipts(id,expires) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING id',
+    [ambiguous(job.id),t+retention]);
+  return rows.length===1;
 }
 
 // Send strictly to the owner, never echo exception strings or user content.

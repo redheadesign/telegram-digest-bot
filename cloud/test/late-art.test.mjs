@@ -8,8 +8,8 @@ import {seedMessages} from './messages-fixture.mjs';
 
 // Synthetic messages, a synthetic JPEG envelope and no external network calls.
 const owner='11',gid='-101',uid='33';
-const scene={slot:'art:0',style:'gazette',scene:'A juggler balances two blue clocks.'};
-const meme={slot:'meme:0',style:'gazette',scene:'A cartoon goose.'};
+const scene={issue:'issue',slot:'art:0',style:'gazette',scene:'A juggler balances two blue clocks.'};
+const meme={issue:'issue',slot:'meme:0',style:'gazette',scene:'A cartoon goose.'};
 const items=[{id:1000,kind:'topic',topic:'Часы',text:'Обсудили время.',quote:'Фоновая реплика'}];
 const jpeg=Buffer.from([255,216,...new Array(80).fill(7),255,217]).toString('base64');
 const handle=({id,lease},op,extra={})=>({id,lease,op,...extra});
@@ -28,9 +28,23 @@ test('deferred illustrations are independent from acknowledged digests',async su
   const query=(sql,args=[])=>pg.query(sql,args).then(result=>result.rows);
   const db=fn=>pg.transaction(tx=>fn((sql,args=[])=>tx.query(sql,args).then(result=>result.rows)));
   const calls=[];
+  function rich(body){return JSON.parse(body.get('rich_message'));}
   const send=async(method,body)=>{
     calls.push({method,body});
-    return {message_id:method==='sendRichMessage'?147:148};
+    assert.ok(['sendRichMessage','editMessageText'].includes(method));
+    const data=body instanceof FormData?rich(body):body.rich_message;
+    const chat=body instanceof FormData?body.get('chat_id'):body.chat_id;
+    const photos=[...(data.html||'').matchAll(/tg:\/\/photo\?id=(\w+)/g)].map(([,id])=>({
+      type:'photo',photo:[{file_id:'telegram_'+id}]
+    }));
+    if(method==='editMessageText'){
+      assert.equal(body.get('message_id'),'147');
+      assert.equal(body.has('reply_parameters'),false);
+      assert.equal(body.has('message_thread_id'),false);
+    }
+    const blocks=data.html?.includes('<tg-slideshow>')?
+      [...photos.slice(0,-2),{type:'slideshow',blocks:photos.slice(-2)}]:photos;
+    return {message_id:147,chat:{id:chat},rich_message:{blocks}};
   };
   let t=1700000000;
   const run=(input,overrides={})=>workerAction(input,{db,c,t,owner,send,...overrides});
@@ -38,8 +52,8 @@ test('deferred illustrations are independent from acknowledged digests',async su
   const post=(job,extra={},overrides)=>run(handle(job,'finish',{items,pending_art:[scene],...extra}),overrides);
   const draw=(job,overrides)=>run(handle(job,'art_finish',{jpeg}),overrides);
   const artRows=()=>query('SELECT * FROM late_art ORDER BY slot');
-  const create=async(id='issue')=>{
-    await seedMessages(pg,c,gid,uid,t-10,51);
+  const create=async(id='issue',source=gid)=>{
+    await seedMessages(pg,c,gid,uid,t-10,51,source);
     await query('INSERT INTO jobs(id,gid,a,b,expires,manual) VALUES($1,$2,$3,$4,$5,true)',
       [id,gid,t-60,t,t+7*DAY]);
     const job=await claim();
@@ -58,15 +72,15 @@ test('deferred illustrations are independent from acknowledged digests',async su
 
   await suite.test('partial delivery, repeated requests, restart, priority and topic routing',async()=>{
     const job=await create();
-    const extra={pending_art:[scene,scene,meme],illustrations:[{topic:'Часы',jpeg}]};
+    const extra={pending_art:[scene,scene,meme],memes:[{sourceId:1001,caption:'Гусь спешит'}]};
     assert.equal((await post(job,extra)).status,'sent');
     assert.equal((await post(job,extra)).status,'stale');
     assert.equal(calls.length,1);
-    assert.ok(calls[0].body instanceof FormData);
+    assert.ok(calls[0].body.rich_message.markdown.includes('Часы'));
     assert.deepEqual(await query('SELECT mid FROM messages'),[]);
     const encrypted=await artRows();
-    assert.equal(encrypted.length,2);
-    assert.ok(encrypted.every(row=>row.state==='queued'&&!row.body.includes('clock')));
+    assert.equal(encrypted.length,1);
+    assert.ok(encrypted.every(row=>row.state==='queued'&&!row.body.includes('clock')&&!row.body.includes('Часы')));
     assert.equal((await claim()).status,'idle');
     t+=600;
     await ddl('late-art.sql');
@@ -80,40 +94,54 @@ test('deferred illustrations are independent from acknowledged digests',async su
     assert.equal((await run(handle(art,'art_heartbeat'))).status,'ok');
     assert.equal((await draw(art)).status,'sent');
     assert.equal((await draw(art)).status,'stale');
-    assert.equal(calls[1].method,'sendPhoto');
+    assert.equal(calls[1].method,'editMessageText');
     const form=calls[1].body;
     assert.equal(form.get('chat_id'),gid);
-    assert.equal(form.get('message_thread_id'),'55');
-    assert.deepEqual(JSON.parse(form.get('reply_parameters')),{message_id:147,allow_sending_without_reply:false});
-    assert.equal(form.get('photo').type,'image/jpeg');
-    assert.equal(form.has('caption'),false);
-    assert.equal((await artRows())[0].body,null);
+    assert.equal(form.get('late0').type,'image/jpeg');
+    assert.ok(rich(form).html.includes('<h2>Часы</h2>\n\n<img src="tg://photo?id=late0"/>'));
+    assert.ok((await artRows())[0].body);
     const second=await claim();
     assert.deepEqual(second.art,meme);
     assert.equal((await draw(second)).status,'sent');
     assert.equal(calls.length,3);
+    const updated=rich(calls[2].body);
+    assert.equal(updated.media.length,2);
+    assert.equal(updated.media[0].media.media,'telegram_late0');
+    assert.ok(updated.html.includes('<figure>'));
+    assert.ok(updated.html.includes('Гусь спешит'));
+    assert.ok(updated.html.includes(process.env.BOT_LANGUAGE==='en'?'Memes of the day':'Мемы дня'));
+    assert.equal((await artRows())[0].body,null);
   });
 
-  await suite.test('ambiguous parent or missing message id never activates pending images',async()=>{
+  await suite.test('unconfirmed publication cannot activate the template before a confirmed retry',async()=>{
     const job=await create();
-    assert.equal((await post(job,{}, {send:async()=>({})})).status,'unknown');
+    assert.equal((await post(job,{}, {send:async()=>({})})).status,'queued');
     assert.deepEqual(await artRows(),[]);
     t+=601;
-    assert.equal((await claim()).status,'idle');
+    const retried=await claim();
+    assert.equal(retried.status,'job');
+    assert.equal((await post(retried)).status,'sent');
+    assert.equal((await artRows()).length,1);
   });
 
-  await suite.test('ambiguous photo send never replays text or picture',async()=>{
+  await suite.test('ambiguous edits use the same parent and cached JPEG on retry',async()=>{
     await post(await create());
     t+=601;
     const art=await claim();
-    const uncertain=await draw(art,{send:async()=>{throw Error('timeout');}});
-    assert.equal(uncertain.status,'unknown');
+    const uncertain=await draw(art,{send:async(method,body)=>{
+      await send(method,body);
+      throw Error('timeout');
+    }});
+    assert.equal(uncertain.status,'queued');
     assert.equal((await draw(art)).status,'stale');
     t+=600;
-    assert.equal((await claim()).status,'idle');
+    const retry=await claim();
+    assert.equal(retry.art.jpeg,jpeg);
+    assert.equal((await draw(retry)).status,'sent');
     assert.equal((await artRows())[0].body,null);
     assert.equal((await query("SELECT state FROM jobs WHERE id='issue'"))[0].state,'sent');
-    assert.equal(calls.length,1);
+    assert.deepEqual(calls.map(x=>x.method),['sendRichMessage','editMessageText','editMessageText']);
+    assert.deepEqual(rich(calls[1].body),rich(calls[2].body));
   });
 
   await suite.test('loss of a DB commit after sending leaves a durable sending marker',async()=>{
@@ -129,9 +157,12 @@ test('deferred illustrations are independent from acknowledged digests',async su
     await assert.rejects(draw(art,{db:crashing}),/restart/);
     assert.equal((await artRows())[0].state,'sending');
     t+=91;
-    assert.equal((await claim()).status,'idle');
-    assert.equal((await artRows())[0].state,'unknown');
-    assert.equal(calls.length,2);
+    const retry=await claim();
+    assert.equal(retry.art.jpeg,jpeg);
+    assert.equal((await draw(retry)).status,'sent');
+    assert.equal((await artRows())[0].body,null);
+    assert.equal(calls.length,3);
+    assert.deepEqual(rich(calls[1].body),rich(calls[2].body));
   });
 
   await suite.test('Telegram rate limit preserves the JPEG without regeneration',async()=>{
@@ -148,7 +179,7 @@ test('deferred illustrations are independent from acknowledged digests',async su
     assert.equal((await draw(retry)).status,'sent');
   });
 
-  await suite.test('Telegram rejection of rich text keeps the prepared JPEG for a reply',async()=>{
+  await suite.test('Telegram rejection of rich text keeps the prepared JPEG for an edit',async()=>{
     const job=await create();
     const result=await post(job,{pending_art:[],illustrations:[{topic:'Часы',jpeg}]},{
       send:async(method,body)=>{
@@ -160,7 +191,7 @@ test('deferred illustrations are independent from acknowledged digests',async su
     const photo=await claim();
     assert.equal(photo.art.jpeg,jpeg);
     assert.equal((await draw(photo)).status,'sent');
-    assert.deepEqual(calls.map(x=>x.method),['sendRichMessage','sendPhoto']);
+    assert.deepEqual(calls.map(x=>x.method),['sendRichMessage','editMessageText']);
   });
 
   await suite.test('source expiry and bounded retries remain effective across restarts',async()=>{
@@ -242,7 +273,7 @@ test('deferred illustrations are independent from acknowledged digests',async su
     assert.equal((await artRows())[0].state,'failed');
   });
 
-  await suite.test('the original owner receives an unthreaded reply, no group identifier',async()=>{
+  await suite.test('the original owner receives an edit without a group identifier',async()=>{
     await query("UPDATE groups SET dest='owner'");
     await post(await create());
     t+=600;
@@ -250,18 +281,18 @@ test('deferred illustrations are independent from acknowledged digests',async su
     const form=calls[1].body;
     assert.equal(form.get('chat_id'),owner);
     assert.equal(form.has('message_thread_id'),false);
-    assert.equal(JSON.parse(form.get('reply_parameters')).message_id,147);
+    assert.equal(form.get('message_id'),'147');
   });
 
   await suite.test('disabling memes cancels only the remaining meme images',async()=>{
-    await post(await create(),{pending_art:[scene,meme]});
+    await post(await create(),{pending_art:[scene,meme],memes:[{sourceId:1001,caption:'Гусь'}]});
     t+=600;
     process.env.MEMES='false';
     const art=await claim();
     assert.deepEqual(art.art,scene);
     assert.equal((await draw(art)).status,'sent');
     assert.equal((await claim()).status,'idle');
-    assert.deepEqual((await artRows()).map(row=>row.slot),[scene.slot]);
+    assert.equal((await artRows())[0].body,null);
   });
 
   await suite.test('switches also apply to already generated incoming data',async()=>{
@@ -273,5 +304,143 @@ test('deferred illustrations are independent from acknowledged digests',async su
     await post(job,{pending_art:[scene,meme],illustrations:[{topic:'Часы',jpeg}]});
     assert.equal(calls[0].body instanceof FormData,false);
     assert.deepEqual(await artRows(),[]);
+  });
+
+  await suite.test('missing file_id uses sealed JPEG and preserves links and captions',async()=>{
+    await query("UPDATE groups SET telegram_id='-1001234567890'");
+    const job=await create('issue','-1001234567890');
+    const res=await post(job,{pending_art:[meme],illustrations:[{topic:'Часы',jpeg}],
+      memes:[{sourceId:1001,caption:'Только мем'}]},{send:async()=>({message_id:147})});
+    assert.equal(res.status,'sent');
+    t+=600;
+    assert.equal((await draw(await claim())).status,'sent');
+    const form=calls[0].body;
+    assert.equal(form.get('illustration1').type,'image/jpeg');
+    assert.equal(form.get('late0').type,'image/jpeg');
+    assert.equal(form.get('chat_id'),'-1001234567890');
+    assert.ok(rich(form).html.includes('https://t.me/c/1234567890/1000'));
+    assert.ok(rich(form).html.includes('https://t.me/c/1234567890/1001'));
+    assert.ok(rich(form).html.includes('Только мем'));
+  });
+
+  await suite.test('acknowledged edits survive another failed render and a no-change replay',async()=>{
+    const tasks=[scene,meme,{...meme,slot:'meme:1'}];
+    await post(await create(),{pending_art:tasks,memes:[
+      {sourceId:1001,caption:'Гусь спешит'},{sourceId:1002,caption:'Пингвин'}
+    ]});
+    t+=600;
+    assert.equal((await draw(await claim())).status,'sent');
+    const goose=await claim();
+    assert.equal((await run(handle(goose,'art_defer',{detail:'limit'}))).status,'queued');
+    const penguin=await claim();
+    const timeout={send:async()=>{throw Object.assign(Error(),{name:'TimeoutError'});}};
+    assert.equal((await draw(penguin,timeout)).status,'queued');
+    t+=600;
+    assert.equal((await draw(await claim())).status,'sent');
+    const latest=rich(calls.at(-1).body);
+    assert.equal(latest.media.length,3);
+    assert.equal(latest.media.find(x=>x.id==='late0').media.media,'telegram_late0');
+    assert.ok(latest.html.includes('<tg-slideshow>'));
+    const replay=await claim();
+    assert.equal(replay.art.jpeg,jpeg);
+    const unchanged={send:async(method,body)=>{
+      assert.equal(method,'editMessageText');
+      assert.equal(rich(body).html,latest.html);
+      throw Object.assign(Error(),{code:400,notModified:true});
+    }};
+    assert.equal((await draw(replay,unchanged)).status,'sent');
+    assert.equal((await artRows())[0]?.body??null,null);
+    assert.equal((await artRows())[0].state,'sent');
+  });
+
+  await suite.test('no guessing when legacy theme is ambiguous or caption was filtered',async()=>{
+    await post(await create(),{items:[...items,{...items[0],id:1001,topic:'Встреча'}],pending_art:[scene,meme],
+      memes:[{sourceId:2000,caption:'Нет источника'}]});
+    t+=600;
+    assert.equal((await claim()).status,'idle');
+    assert.equal((await artRows())[0]?.body??null,null);
+  });
+
+  await suite.test('a reordered drawing plan selects the exact escaped heading',async()=>{
+    const second={...items[0],id:1001,topic:'Cats & dogs',text:'Cats win again.'};
+    await post(await create(),{items:[...items,second],pending_art:[{...scene,topic:second.topic}]});
+    t+=600;
+    assert.equal((await draw(await claim())).status,'sent');
+    const html=rich(calls[1].body).html;
+    assert.ok(html.includes('<h2>Cats &amp; dogs</h2>\n\n<img src="tg://photo?id=late0"/>'));
+    assert.equal(html.includes('<h2>Часы</h2>\n\n<img'),false);
+  });
+
+  await suite.test('a closed topic cannot receive an in-flight edit',async()=>{
+    await post(await create());
+    t+=600;
+    const art=await claim();
+    await query("INSERT INTO forum_topics(gid,thread,closed) VALUES($1,55,true)",[gid]);
+    assert.equal((await draw(art)).status,'stale');
+    assert.equal(calls.length,1);
+  });
+
+  await suite.test('legacy standalone reply tasks are purged without sending messages',async()=>{
+    await post(await create());
+    await query("UPDATE late_art SET slot='art:0',body='legacy'");
+    t+=600;
+    assert.equal((await claim()).status,'idle');
+    assert.deepEqual(await artRows(),[]);
+    assert.equal(calls.length,1);
+  });
+
+  await suite.test('a changed post id invalidates the encrypted edit',async()=>{
+    await post(await create());
+    await query("UPDATE jobs SET sent_id=148");
+    t+=600;
+    assert.equal((await claim()).status,'idle');
+    assert.equal((await artRows())[0].body,null);
+    assert.equal(calls.length,1);
+  });
+
+  await suite.test('a rate limit on the last try also delays the next illustration',async()=>{
+    await post(await create(),{pending_art:[scene,meme],memes:[{sourceId:1001,caption:'Goose'}]});
+    t+=600;
+    const limited={send:async()=>{throw Object.assign(Error(),{code:429,retry:90});}};
+    for(const result of ['queued','queued','failed']){
+      const current=await claim();
+      assert.equal(current.art.slot,scene.slot);
+      assert.equal((await draw(current,limited)).status,result);
+      t+=89;
+      assert.equal((await claim()).status,'idle');
+      t++;
+    }
+    const last=await claim();
+    assert.equal(last.art.slot,meme.slot);
+    assert.equal((await draw(last)).status,'sent');
+    assert.equal(rich(calls.at(-1).body).media.length,1);
+  });
+
+  await suite.test('a standalone meme carousel keeps its localized title',async()=>{
+    const memes=[{sourceId:1001,caption:'Goose',jpeg},{sourceId:1002,caption:'Penguin'}];
+    await post(await create(),{quiet:true,items:[],pending_art:[{...meme,slot:'meme:1'}],memes});
+    const original=rich(calls[0].body).html.split('\n')[0];
+    assert.equal(original,process.env.BOT_LANGUAGE==='en'?'<h1>Memes of the day</h1>':'<h1>Мемы дня</h1>');
+    t+=600;
+    assert.equal((await draw(await claim())).status,'sent');
+    const changed=rich(calls[1].body);
+    assert.equal(changed.html.split('\n')[0],original);
+    assert.ok(changed.html.includes('<tg-slideshow>'));
+    assert.equal(changed.media.length,2);
+    assert.equal(changed.media[0].media.media,'telegram_meme1');
+  });
+
+  await suite.test('an irrecoverable edit never falls back to a reply',async()=>{
+    await post(await create());
+    t+=600;
+    const res=await draw(await claim(),{send:async(method,body)=>{
+      await send(method,body);
+      throw Object.assign(Error(),{code:403});
+    }});
+    assert.equal(res.status,'failed');
+    assert.equal((await artRows())[0].body,null);
+    assert.deepEqual(calls.map(x=>x.method),['sendRichMessage','editMessageText']);
+    t+=7200;
+    assert.equal((await claim()).status,'idle');
   });
 });

@@ -1,11 +1,19 @@
 import {DAY,nonce} from './base.mjs';
 import {readHold} from './guard.mjs';
+import {memeSection} from './digest-format.mjs';
+import {en,tr} from './i18n.mjs';
 
 const LEASE=180, MAX_TRIES=3;
 export const illustrationsEnabled=()=>process.env.ILLUSTRATIONS!=='false';
 export const memesEnabled=()=>process.env.MEMES!=='false';
-const enabled=slot=>illustrationsEnabled()&&(!slot.startsWith('meme:')||memesEnabled());
+
+// One encrypted template per acknowledged post. Individual image attempts
+// share the draft, preventing a later edit from removing an earlier image.
 const stale={status:'stale'};
+const chatId=(j,owner)=>String(j.dest==='owner'?owner:j.telegram_id||j.gid);
+const context=(j,owner)=>JSON.stringify(['edit:v2',j.id,j.gid,j.sent_id,j.dest,
+  String(owner),chatId(j,owner),j.forum,j.dest_thread]);
+const encode=(c,j,owner,state)=>c.seal(context(j,owner),state);
 
 export function jpegBytes(value){
   if(typeof value!=='string'||value.length>374000||!/^[A-Za-z0-9+/]+={0,2}$/.test(value))return null;
@@ -15,126 +23,292 @@ export function jpegBytes(value){
   return bytes;
 }
 
-// Bind each encrypted scene to a particular recipient, topic and issue, even
-// if the operator changes the owner while the service is offline.
-function scope(row,owner){
-  const recipient=row.dest==='owner'?String(owner):row.telegram_id||row.gid;
-  return JSON.stringify(['late-art',row.id,row.job_id,row.slot,row.dest,recipient,row.dest_thread]);
-}
+const tag=id=>'<img src="tg://photo?id='+id+'"/>';
+const photoNames=html=>[...html.matchAll(/<img src="tg:\/\/photo\?id=([A-Za-z0-9_-]+)"\/>/g)].map(m=>m[1]);
 
-export async function stageArt(q,c,t,owner,job,entries,ready=false){
-  if(!illustrationsEnabled()||!Array.isArray(entries))return;
-  const expires=Math.min(t+DAY,Number(job.parts_exp),Number(job.expires));
-  if(expires<=t)return;
-  for(const entry of entries.slice(0,6)){
-    const slot=entry?.slot;
-    if(typeof slot!=='string'||!/^[a-zA-Z0-9_:-]{1,64}$/.test(slot)||!enabled(slot))continue;
-    if(!ready&&(Object.hasOwn(entry,'jpeg')||Buffer.byteLength(JSON.stringify(entry))>16384))continue;
-    const id=nonce();
-    const body=c.seal(scope({...job,id,job_id:job.id,slot},owner),entry);
-    await q(`INSERT INTO late_art(id,job_id,slot,body,lease_end,expires)
-      VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(job_id,slot) DO NOTHING`,
-      [id,job.id,slot,body,t+(ready?0:600),expires]);
+// Only server-rendered HTML reaches this helper. Existing pictures can be
+// referenced by their Telegram file_id, new ones require a multipart upload.
+export function illustratedForm(route,markdown,files){
+  const media=[];
+  const form=new FormData();
+  for(const [id,value] of files){
+    if(!markdown.includes(tag(id)))continue;
+    const upload=Buffer.isBuffer(value);
+    if(upload)form.append(id,new Blob([value],{type:'image/jpeg'}),id+'.jpg');
+    media.push({id,media:{type:'photo',media:upload?'attach://'+id:value}});
   }
+  if(!media.length)return null;
+  for(const [key,value] of Object.entries(route))form.append(key,String(value));
+  const html=markdown.replace(/^# (.+)$/m,'<h1>$1</h1>').replace(/^## (.+)$/gm,'<h2>$1</h2>');
+  form.append('rich_message',JSON.stringify({html,media,skip_entity_detection:true}));
+  return form;
 }
 
-// Use only files that were actually attached to a rejected rich message.
-export function rejectedPhotos(markdown,files){
-  const entries=[];
-  for(const [name,bytes] of files){
-    if(!markdown.includes('<img src="tg://photo?id='+name+'"/>'))continue;
-    const slot=(name.startsWith('meme')?'meme:':'art:')+'prepared:'+name;
-    entries.push({slot,jpeg:bytes.toString('base64')});
+function render(draft){
+  const body=draft.body.join('\n\n');
+  return [body,memeSection(draft.slides,true,!body,draft.label)].filter(Boolean).join('\n\n');
+}
+
+// File IDs are supplied only by the authenticated Bot API response, in visual
+// order (not multipart order). Keep the encrypted JPEG when an ID is absent.
+function savedPhotos(message,draft){
+  const blocks=message?.rich_message?.blocks;
+  if(!Array.isArray(blocks))return false;
+  const photos=blocks.flatMap(block=>block.type==='slideshow'?block.blocks||[]:block.type==='photo'?[block]:[]);
+  const names=photoNames(render(draft));
+  if(photos.length!==names.length||photos.some(p=>p.type!=='photo'))return false;
+  for(const [i,photo] of photos.entries()){
+    const id=Array.isArray(photo.photo)?photo.photo.at(-1)?.file_id:null;
+    if(typeof id==='string'&&/^[A-Za-z0-9_-]{1,512}$/.test(id))draft.media[names[i]]={file:id};
   }
-  return entries;
+  return true;
 }
 
-const live=`SELECT a.*,j.gid,j.sent_id AS parent_id,g.dest,g.dest_thread,g.telegram_id,g.forum
+const titleKey=s=>s.normalize('NFC').trim().replace(/ +/g,' ').toLocaleLowerCase(en?'en':'ru').replaceAll('ё','е').replace(/[‐‑–—]/g,'-');
+function targetFor(art,draft){
+  if(art.slot.startsWith('meme:')){
+    const slide=draft.slides.findIndex(s=>s.slot===Number(art.slot.at(-1))&&!s.photo);
+    return slide>=0?{slide}:null;
+  }
+  // An art slot is a plan index, not a heading index. Never insert an image
+  // under a guessed heading when an old worker did not report the topic.
+  const topic=art.topic??art.subject;
+  const key=typeof topic==='string'?titleKey(topic.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')):'';
+  const indices=[];
+  for(const [i,part] of draft.body.entries()){
+    if(!part.startsWith('<h2>')||!part.endsWith('</h2>')||draft.body[i+1]?.startsWith('<img '))continue;
+    if(!key||titleKey(part.slice(4,-5))===key)indices.push(i);
+  }
+  return indices.length===1?{heading:indices[0]}:null;
+}
+
+export function pendingArt(c,j,owner,t,requests,readyFiles,markdown,source){
+  const expires=Math.min(t+DAY,Number(j.parts_exp),Number(j.expires));
+  if(!illustrationsEnabled()||expires<=t+60||!source||(!readyFiles&&!requests?.length))return null;
+  const {body,slides,files,message}=source;
+  if(message?.chat&&String(message.chat.id)!==chatId(j,owner))return null;
+  if(message&&message.message_id!==j.sent_id)return null;
+  const draft={label:tr('Мемы дня','Memes of the day'),
+    body:body?body.split('\n\n'):[],slides:slides.map(({slot,line,photo})=>({slot,line,photo})),media:{}};
+  if(render(draft)!==markdown)return null;
+  const names=photoNames(markdown);
+  for(const id of names){
+    const bytes=files.get(id);
+    if(!bytes)return null;
+    draft.media[id]={jpeg:bytes.toString('base64')};
+  }
+  if(!readyFiles)savedPhotos(message,draft);
+  const items=[];
+  function add(art,target,delay){
+    if(items.length>=6||items.some(x=>x.art.slot===art.slot||
+        (target.slide!=null&&target.slide===x.target.slide)||
+        (target.heading!=null&&target.heading===x.target.heading)))return;
+    items.push({n:items.length,art,target,tries:0,due:Math.min(t+delay,expires-61)});
+  }
+  // A plain fallback needs a single edit to restore all prepared pictures.
+  if(readyFiles&&names.length){
+    const name=names.find(id=>!id.startsWith('meme'))||names[0];
+    add({slot:(name.startsWith('meme')?'meme:':'art:')+'prepared:'+name,jpeg:draft.media[name].jpeg},{prepared:true},0);
+  }
+  for(const art of Array.isArray(requests)?requests.slice(0,6):[]){
+    if(typeof art?.slot!=='string'||!/^(art|meme):[0-2]$/.test(art.slot))continue;
+    if(art.slot.startsWith('meme:')&&!memesEnabled())continue;
+    const target=targetFor(art,draft);
+    if(!target)continue;
+    // The worker receives the isolated drawing contract, never the draft.
+    const task={slot:art.slot,issue:j.id,style:art.style==='red_ink'?'red_ink':'gazette'};
+    if(typeof art.scene==='string'&&art.scene.trim())task.scene=art.scene;
+    else if(typeof art.subject==='string'&&art.subject.trim()&&art.subject.length<=60)task.subject=art.subject;
+    else continue;
+    if(typeof art.reading==='string'&&typeof art.foil==='string'){
+      task.reading=art.reading;task.foil=art.foil;
+    }
+    if(Buffer.byteLength(JSON.stringify(task))<=16384)add(task,target,600);
+  }
+  if(!items.length)return null;
+  return {body:encode(c,j,owner,{items,draft}),expires,next:Math.min(...items.map(x=>x.due))};
+}
+
+const live=`SELECT j.id,j.gid,j.sent_id,g.dest,g.dest_thread,g.telegram_id,g.forum,
+    a.id AS row_id,a.expires,a.body,a.state,a.lease,a.lease_end
     FROM late_art a JOIN jobs j ON j.id=a.job_id JOIN groups g ON g.id=j.gid
-    WHERE j.state='sent' AND j.sent_id>0 AND g.member AND g.active
-      AND a.expires>$1 AND j.expires>$1`;
+    WHERE j.state='sent' AND j.sent_id>0 AND g.member AND g.active AND g.selected
+      AND a.slot='edit:v2' AND a.state IN ('queued','running','sending')
+      AND a.expires>$1 AND j.expires>$1
+      AND NOT EXISTS(SELECT 1 FROM forum_topics f WHERE f.gid=g.id AND f.thread=g.dest_thread
+        AND f.closed AND g.forum AND g.dest='group')`;
 
-async function finish(q,id,status,mid=null){
-  await q('UPDATE late_art SET state=$2,sent_id=$3,body=NULL,lease=NULL,lease_end=0 WHERE id=$1',
-    [id,status,mid]);
-  return {status};
+async function store(q,c,j,owner,state,lease=null,until=null,terminal='failed'){
+  const items=state?.items||[];
+  const active=items.find(a=>a.stage);
+  const next=items.length?(until??Math.min(...items.map(a=>a.due))):0;
+  const status=items.length?(active?.stage||'queued'):terminal;
+  const body=items.length?encode(c,j,owner,state):null;
+  await q(`UPDATE late_art SET body=$2,state=$3,lease=$4,lease_end=$5,
+    attempts=$6,sent_id=$7 WHERE id=$1`,
+    [j.row_id,body,status,lease,next,active?.tries||0,status==='sent'?j.sent_id:null]);
+}
+
+async function readArt(q,c,j,owner){
+  let state;
+  try{state=c.read(context(j,owner),j.body);}
+  catch{
+    // Do not redirect a queued edit if the chat, owner or forum route changes.
+    await store(q,c,j,owner,null);
+    return null;
+  }
+  if(!illustrationsEnabled())state.items=[];
+  else if(!memesEnabled()){
+    // Keep published content intact. A plain fallback has no photos yet.
+    if(state.items.some(a=>a.target.prepared)){
+      for(const slide of state.draft.slides){
+        if(!slide.photo?.startsWith('meme'))continue;
+        delete state.draft.media[slide.photo];
+        slide.photo=null;
+      }
+    }
+    state.items=state.items.filter(a=>!a.art.slot.startsWith('meme:'));
+  }
+  if(!state.items.length){
+    await store(q,c,j,owner,null);
+    return null;
+  }
+  return state;
 }
 
 export async function claimArt(q,c,t,owner,claimKey){
-  // This is reached only after the regular queue has had first choice.
-  await q(`DELETE FROM late_art WHERE expires<=$1 OR NOT $2::boolean
-    OR (NOT $3::boolean AND slot LIKE 'meme:%')`,[t,illustrationsEnabled(),memesEnabled()]);
+  // Old reply tasks have no editable template. Never post those as replies.
+  await q("DELETE FROM late_art WHERE expires<=$1 OR slot<>'edit:v2' OR NOT $2::boolean",
+    [t,illustrationsEnabled()]);
   if(!illustrationsEnabled())return {status:'idle'};
-  await q(`UPDATE late_art SET state=CASE WHEN state='sending' THEN 'unknown' ELSE 'failed' END,
-    body=NULL,lease=NULL,lease_end=0 WHERE lease_end<=$1
-      AND (state='sending' OR (state='running' AND attempts>=$2))`,[t,MAX_TRIES]);
-  const [a]=await q(live+` AND ((a.state IN ('queued','running') AND a.lease_end<=$1)
-    OR (a.state='running' AND a.lease=$2))
-    ORDER BY (a.lease=$2) DESC NULLS LAST,a.lease_end,a.expires,a.slot LIMIT 1`,[t,claimKey]);
-  if(!a)return {status:'idle'};
-  let art;
-  try{art=c.read(scope(a,owner),a.body);}
-  catch{await finish(q,a.id,'failed');return {status:'idle'};}
-  const replay=a.state==='running'&&Number(a.lease_end)>t&&a.lease===claimKey;
-  const lease=claimKey&&(replay||a.lease!==claimKey)?claimKey:nonce();
-  await q(`UPDATE late_art SET state='running',lease=$2,lease_end=$3,
-    attempts=attempts+$4 WHERE id=$1`,[a.id,lease,t+LEASE,replay?0:1]);
-  return {status:'art',id:a.id,lease,art,expires:Number(a.expires)};
+  for(let i=0;i<8;i++){
+    const [j]=await q(live+` AND (a.lease_end<=$2 OR a.lease=$3)
+      ORDER BY (a.lease=$3) DESC NULLS LAST,a.lease_end,a.expires,a.id LIMIT 1`,[t+60,t,claimKey]);
+    if(!j)break;
+    const state=await readArt(q,c,j,owner);
+    if(!state)continue;
+    const previous=state.items.find(a=>a.stage);
+    const replay=previous&&j.lease===claimKey&&Number(j.lease_end)>t;
+    if(previous?.stage==='sending'){
+      if(replay)break;
+      // The update might have reached Telegram before the DB commit failed.
+      applyPicture(state.draft,previous);
+    }
+    if(previous&&!replay&&previous.tries>=MAX_TRIES){
+      state.items=state.items.filter(x=>x!==previous);
+      await store(q,c,j,owner,state);
+      continue;
+    }
+    const item=previous||state.items.find(a=>a.due<=t);
+    if(!item){
+      await store(q,c,j,owner,state);
+      continue;
+    }
+    if(!replay)item.tries++;
+    item.stage='running';
+    const lease=claimKey&&(replay||j.lease!==claimKey)?claimKey:nonce();
+    await store(q,c,j,owner,state,lease,t+LEASE);
+    return {status:'art',id:j.row_id+':'+item.n,lease,art:item.art,expires:Number(j.expires)};
+  }
+  return {status:'idle'};
 }
 
-async function defer(q,a,t,retryAfter,body=a.body){
-  const delay=Number.isSafeInteger(retryAfter)&&retryAfter>0?retryAfter:(a.attempts===1?600:3600);
-  if(a.attempts>=MAX_TRIES||t+delay>=Number(a.expires))return finish(q,a.id,'failed');
-  await q("UPDATE late_art SET state='queued',lease=NULL,lease_end=$2,body=$3 WHERE id=$1",
-    [a.id,t+delay,body]);
-  return {status:'queued'};
+function applyPicture(draft,item){
+  const id='late'+item.n;
+  if(item.target.prepared||draft.media[id])return;
+  draft.media[id]={jpeg:item.art.jpeg};
+  const {slide,heading}=item.target;
+  if(slide!=null)draft.slides[slide].photo=id;
+  else draft.body[heading]+='\n\n'+tag(id);
 }
 
-export async function artAction(input,{db,c,t,owner,send}){
-  const params=[t,String(input.id||''),String(input.lease||'')];
-  const locked=live+' AND a.id=$2 AND a.lease=$3 AND a.lease_end>$1';
-  const result=await db(async q=>{
-    const [a]=await q(locked+" AND a.state='running'",params);
-    if(!a)return stale;
-    if(!enabled(a.slot))return finish(q,a.id,'failed');
-    if(await readHold(q,t))return stale;
-    try{c.read(scope(a,owner),a.body);}
-    catch{return finish(q,a.id,'failed');}
+export async function artAction(input,{db,c,t,owner,send,log=()=>{}}){
+  const match=/^([A-Za-z0-9_-]{1,100}):([0-5])$/.exec(String(input.id||''));
+  if(!match||typeof input.lease!=='string'||!input.lease)return stale;
+  async function locked(q,stage,run){
+    const [j]=await q(live+' AND a.id=$2 AND a.lease=$3 AND a.lease_end>$4',
+      [t+60,match[1],input.lease,t]);
+    if(!j)return stale;
+    const state=await readArt(q,c,j,owner);
+    const item=state?.items.find(a=>a.n===Number(match[2])&&a.stage===stage);
+    if(!item)return stale;
+    const save=(lease,until)=>store(q,c,j,owner,state,lease,until);
+    async function finish(status,diagnostic,until=null){
+      state.items=state.items.filter(x=>x!==item);
+      await store(q,c,j,owner,state,null,until,status);
+      log('art_'+status);
+      return {status,...(diagnostic&&{diagnostic})};
+    }
+    async function defer(delay,diagnostic){
+      const wait=Number.isSafeInteger(delay)&&delay>0?delay:item.tries===1?600:3600;
+      // A rate limit applies to every pending edit of this post, even when
+      // the active image has just exhausted its own attempt budget.
+      const until=diagnostic==='tg_edit_429'?t+wait:null;
+      if(item.tries>=MAX_TRIES||t+wait>=Number(j.expires)-60)return finish('failed',diagnostic,until);
+      item.due=t+wait;
+      delete item.stage;
+      await save(null,until);
+      return {status:'queued',...(diagnostic&&{diagnostic})};
+    }
+    if(await readHold(q,t)){
+      item.tries--;delete item.stage;
+      await save();
+      return stale;
+    }
+    return run({j,item,draft:state.draft,save,finish,defer});
+  }
+  const result=await db(q=>locked(q,'running',async({j,save,defer,item})=>{
     if(input.op==='art_heartbeat'){
-      await q('UPDATE late_art SET lease_end=$2 WHERE id=$1',[a.id,t+LEASE]);
+      await q("UPDATE late_art SET lease_end=$2 WHERE id=$1 AND state='running' AND lease=$3",
+        [j.row_id,t+LEASE,input.lease]);
       return {status:'ok'};
     }
-    if(input.op==='art_defer')return defer(q,a,t,input.retry_after);
-    if(input.op!=='art_finish')return stale;
-    const jpeg=jpegBytes(input.jpeg);
-    if(!jpeg)return defer(q,a,t);
-    // Commit the marker before making the external request. If the process
-    // crashes afterwards the outcome is uncertain, never safe to auto-repost.
-    await q("UPDATE late_art SET state='sending',lease_end=$2 WHERE id=$1",[a.id,t+90]);
-    return {status:'send',jpeg};
-  });
-  if(result.status!=='send')return result;
-  return db(async q=>{
-    const [a]=await q(locked+" AND a.state='sending'",params);
-    if(!a)return stale;
-    if(!enabled(a.slot))return finish(q,a.id,'failed');
-    if(await readHold(q,t))return defer(q,a,t,60);
-    const form=new FormData();
-    form.set('chat_id',String(a.dest==='owner'?owner:a.telegram_id||a.gid));
-    if(a.dest==='group'&&a.forum&&a.dest_thread)form.set('message_thread_id',String(a.dest_thread));
-    form.set('reply_parameters',JSON.stringify({message_id:a.parent_id,allow_sending_without_reply:false}));
-    form.set('photo',new Blob([result.jpeg],{type:'image/jpeg'}),'illustration.jpg');
-    let mid;
-    try{mid=(await send('sendPhoto',form,21000))?.message_id;}
-    catch(e){
-      if(e.code===429){
-        const body=c.seal(scope(a,owner),{slot:a.slot,jpeg:input.jpeg});
-        return defer(q,a,t,Number(e.retry),body);
-      }
-      if(e.code===400||e.code===403)return finish(q,a.id,'failed');
-      return finish(q,a.id,'unknown');
+    if(input.op==='art_defer'){
+      log('art_deferred');
+      return defer(input.retry_after);
     }
-    if(!Number.isSafeInteger(mid)||mid<=0)return finish(q,a.id,'unknown');
-    return finish(q,a.id,'sent',mid);
-  });
+    if(input.op!=='art_finish')return stale;
+    if(!jpegBytes(input.jpeg)){
+      log('art_image_invalid');
+      return defer();
+    }
+    // A crash cannot lose the generated JPEG or change the edit target.
+    item.art={slot:item.art.slot,jpeg:item.art.jpeg||input.jpeg};
+    item.stage='sending';
+    await save(input.lease,t+90);
+    return {status:'send'};
+  }));
+  if(result.status!=='send')return result;
+  return db(q=>locked(q,'sending',async({j,item,draft,finish,defer})=>{
+    const route={chat_id:chatId(j,owner),message_id:j.sent_id};
+    const updated=structuredClone(draft);
+    applyPicture(updated,item);
+    const files=new Map(Object.entries(updated.media).map(([id,m])=>[id,m.file||jpegBytes(m.jpeg)]));
+    if([...files.values()].some(x=>!x))return finish('failed','art_image_invalid');
+    const form=illustratedForm(route,render(updated),files);
+    if(!form)return finish('failed','art_image_invalid');
+    let message;
+    try{message=await send('editMessageText',form,21000);}
+    catch(error){
+      if(error?.code===400&&error.notModified===true){
+        Object.assign(draft,updated);
+        return finish('sent');
+      }
+      const code=Number.isInteger(error?.code)&&error.code>=400&&error.code<600?
+        'tg_edit_'+error.code:'tg_edit_transport';
+      log(code);
+      if([400,403].includes(error?.code))return finish('failed',code);
+      // A timeout may mean that the edit landed. Preserve the addition so
+      // any later edit is cumulative even when this acknowledgement was lost.
+      if(error?.code!==429)Object.assign(draft,updated);
+      return defer(error?.code===429?Number(error.retry):null,code);
+    }
+    Object.assign(draft,updated);
+    if(message?.message_id!==j.sent_id||String(message?.chat?.id)!==route.chat_id||
+       !savedPhotos(message,draft)){
+      log('tg_edit_unconfirmed');
+      return defer(null,'tg_edit_unconfirmed');
+    }
+    return finish('sent');
+  }));
 }

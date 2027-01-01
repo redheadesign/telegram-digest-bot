@@ -40,6 +40,8 @@ class Queue:
         self.calls = []
         self.job = {
             "status": "job", "id": "issue", "lease": "lease",
+            "snapshot": "1" * 64, "group_generation": 1,
+            "illustration_style": "gazette", "meme_gallery": False,
             "expires": int(time.time()) + 900, "parts": [], "illustrations": True,
             "messages": [{"id": i, "text": SOURCE if i == 1 else "да"} for i in range(1, 52)],
             **extra,
@@ -78,6 +80,9 @@ class WorkerTests(unittest.TestCase):
         provider_choice = patch.object(ai, "PROVIDER", "openai")
         provider_choice.start()
         self.addCleanup(provider_choice.stop)
+        drafts = patch.object(main, "ready", main.ReadyIssues())
+        drafts.start()
+        self.addCleanup(drafts.stop)
 
     def test_api_round_trip(self):
         q = Queue(next=51)
@@ -105,14 +110,15 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(jpeg.startswith(bytes((255, 216))))
         self.assertLessEqual(len(jpeg), gazette.MAX_JPEG)
 
-    def test_delayed_image_is_separate_and_minimal(self):
+    def test_delayed_image_supplies_exact_heading_without_evidence(self):
         q = Queue()
         with patch.object(ai, "run", side_effect=[[FACT], [{"slot": 0, "scene": SCENE}]]), \
                 patch.object(provider, "image", side_effect=ai.Unavailable("limit")):
             self.assertEqual(main.tick(q), "sent")
         self.assertEqual(q.calls[-1]["items"], [FACT])
         art, = q.calls[-1]["pending_art"]
-        self.assertEqual(art, {"slot": "art:0", "style": "gazette", "issue": "issue", "scene": SCENE})
+        self.assertEqual(art, {"slot": "art:0", "style": "gazette", "issue": "issue",
+                               "scene": SCENE, "topic": FACT["topic"]})
         retry = Queue(art=art)
         with patch.object(ai, "run", side_effect=AssertionError), patch.object(provider, "image", return_value=picture()):
             self.assertEqual(main.tick(retry), "sent")
@@ -125,6 +131,7 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(main.tick(q), "sent")
         art, = q.calls[-1]["pending_art"]
         self.assertEqual(art["subject"], FACT["topic"])
+        self.assertEqual(art["topic"], FACT["topic"])
         self.assertNotIn(FACT["quote"], str(art))
         with patch.object(ai, "run", return_value=[{"slot": 0, "scene": SCENE}]), \
                 patch.object(provider, "image", return_value=picture()):
@@ -142,6 +149,121 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(result["memes"], [{"sourceId": 1, "caption": meme["caption"]}])
         self.assertEqual(result["pending_art"][0]["slot"], "meme:0")
         self.assertNotIn("evidence", result["pending_art"][0])
+
+    def test_planner_first_slot_can_target_another_heading(self):
+        os.environ["BOT_LANGUAGE"] = "en"
+        facts = [dict(FACT, topic="Walk"), dict(FACT, id=2, topic="A change of plans")]
+        q = Queue(parts=[facts])
+        with patch.object(gazette, "plan", return_value=[{"topic": facts[1]["topic"], "scene": SCENE}]), \
+                patch.object(provider, "image", side_effect=TimeoutError):
+            self.assertEqual(main.tick(q), "sent")
+        art, = q.calls[-1]["pending_art"]
+        self.assertEqual(art["slot"], "art:0")
+        self.assertEqual(art["topic"], "A change of plans")
+
+    def test_queued_delivery_reuses_text_and_images_with_new_lease(self):
+        q = Queue()
+        def delayed(payload):
+            answer = q(payload)
+            return {"status": "queued"} if payload["op"] == "finish" else answer
+        with patch.object(ai, "run", side_effect=[[FACT], [{"slot": 0, "scene": SCENE}]]), \
+                patch.object(provider, "image", return_value=picture()):
+            self.assertEqual(main.tick(delayed), "queued")
+        previous = q.calls[-1]
+        self.assertTrue(previous["illustrations"][0]["jpeg"])
+        self.assertIn("issue", main.ready.entries)
+        def wait(payload):
+            q(payload)
+            if payload["op"] == "outcome":
+                return {"status": "queued", "snapshot": q.job["snapshot"]}
+            return {"status": "idle"}
+        self.assertEqual(main.tick(wait), "idle")
+        self.assertEqual(q.ops[-2:], ["claim", "outcome"])
+        q.job.update(lease="fresh", next=51)
+        with patch.object(main, "issue", side_effect=AssertionError):
+            self.assertEqual(main.tick(q), "sent")
+        self.assertEqual(q.ops[-2:], ["claim", "finish"])
+        self.assertEqual(q.calls[-1], dict(previous, lease="fresh"))
+        self.assertFalse(main.ready.entries)
+
+    def test_changed_or_ambiguous_context_rejects_cached_issue(self):
+        for change in ({"id": "elsewhere"}, {"snapshot": "b" * 64}, {"snapshot": None},
+                       {"illustration_style": "red_ink"}, {"group_generation": 2},
+                       {"illustrations": False}, {"meme_gallery": True}):
+            with self.subTest(change=change):
+                q = Queue()
+                old = main.ready.scope(q.job, "profile")
+                main.ready.keep(q.job, old, {"items": [FACT]})
+                current = dict(q.job, **change)
+                self.assertIsNone(main.ready.load(current, main.ready.scope(current, "profile")))
+                if current["id"] == q.job["id"]:
+                    self.assertFalse(main.ready.entries)
+                main.ready.discard(q.job)
+        q = Queue()
+        main.ready.keep(q.job, main.ready.scope(q.job, "old"), {"items": [FACT]})
+        self.assertIsNone(main.ready.load(q.job, main.ready.scope(q.job, "new")))
+        self.assertFalse(main.ready.entries)
+
+    def test_cache_size_age_and_source_deadline_are_bounded(self):
+        now = int(time.time())
+        cache = main.ready
+        with patch.object(main.time, "time", return_value=now) as clock:
+            for index in range(cache.LIMIT + 1):
+                job = Queue(id=str(index), expires=now + 999999).job
+                cache.keep(job, cache.scope(job, "profile"), {"items": [FACT]})
+            self.assertNotIn("0", cache.entries)
+            self.assertEqual(len(cache.entries), cache.LIMIT)
+            oversized = Queue(id="oversized").job
+            with patch.object(cache, "MAX_BYTES", 30):
+                cache.keep(oversized, cache.scope(oversized, "profile"), {"items": [FACT]})
+            self.assertNotIn("oversized", cache.entries)
+            clock.return_value += 600
+            cache.keep(job, cache.scope(job, "profile"), {"items": [FACT]})
+            clock.return_value = now + cache.MAX_AGE
+            cache.prune()
+            self.assertFalse(cache.entries)
+            expires = Queue().job
+            cache.keep(expires, cache.scope(expires, "profile"), {"items": [FACT]})
+            clock.return_value = expires["expires"]
+            cache.prune()
+            self.assertFalse(cache.entries)
+
+    def test_dropped_finish_response_reconciles_without_resending(self):
+        for outcome in ("sent", "cancelled", "unknown", "failed", "stale", "queued"):
+            q = Queue(parts=[[FACT]], illustrations=False)
+            def drop(payload):
+                answer = q(payload)
+                if payload["op"] == "finish":
+                    raise TimeoutError
+                if payload["op"] == "outcome":
+                    # A queued job with revoked sources has no live snapshot.
+                    return {"status": outcome, "snapshot": None}
+                return answer
+            with self.assertRaises(TimeoutError):
+                main.tick(drop)
+            self.assertIn("issue", main.ready.entries)
+            q.job["status"] = "idle"
+            self.assertEqual(main.tick(drop), "idle")
+            self.assertEqual(q.ops, ["claim", "finish", "claim", "outcome"])
+            self.assertFalse(main.ready.entries)
+
+    def test_rejected_finish_discards_ready_issue(self):
+        for status in ("failed", "stale", "unknown"):
+            q = Queue()
+            def reject(payload):
+                answer = q(payload)
+                return {"status": status} if payload["op"] == "finish" else answer
+            with patch.object(main, "issue", return_value={"items": [FACT]}) as build:
+                wrapped = main.ready.scope(q.job, "profile")
+                with patch.object(main.ready, "scope", return_value=wrapped):
+                    main.ready.keep(q.job, wrapped, {"items": [FACT]})
+                    if status == "stale":
+                        with self.assertRaises(main.Stale):
+                            main.tick(reject)
+                    else:
+                        self.assertEqual(main.tick(reject), status)
+                build.assert_not_called()
+            self.assertFalse(main.ready.entries)
 
     def test_rejected_rich_message_reuses_existing_jpeg(self):
         jpeg = base64.b64encode(picture("JPEG")).decode()
